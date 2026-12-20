@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "concorde-rom-builder"
+version = "16.0.0"
+description = "ConcordeOS (OxygenOS 16 Edition) ARM64 AOSP GSI Patcher, RRO Theme, Root & Boot Animation Pipeline"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [
+    { name = "ConcordeOS Engineering" },
+]
+dependencies = []
+
+[project.optional-dependencies]
+fast = [
+    "Pillow>=10.0.0",
+    "zstandard>=0.22.0",
+]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.4.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-q"

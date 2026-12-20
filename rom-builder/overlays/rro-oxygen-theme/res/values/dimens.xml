@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Android Framework Corner Geometry Overrides (OxygenOS 16 Squircle Parity) -->
+    <dimen name="config_dialogCornerRadius">24dp</dimen>
+    <dimen name="config_bottomDialogCornerRadius">24dp</dimen>
+    <dimen name="config_buttonCornerRadius">20dp</dimen>
+    <dimen name="config_progressBarCornerRadius">999dp</dimen>
+    <dimen name="rounded_corner_radius">24dp</dimen>
+    <dimen name="notification_corner_radius">24dp</dimen>
+
+    <!-- OxygenOS 16 Spacing & Container Radii -->
+    <dimen name="concorde_bento_card_radius">24dp</dimen>
+    <dimen name="concorde_control_center_radius">24dp</dimen>
+    <dimen name="concorde_settings_card_radius">20dp</dimen>
+    <dimen name="concorde_icon_tile_radius">16dp</dimen>
+    <dimen name="concorde_screen_gutter">16dp</dimen>
+    <dimen name="concorde_card_spacing">12dp</dimen>
+    <dimen name="concorde_hairline_divider">0.5dp</dimen>
+</resources>

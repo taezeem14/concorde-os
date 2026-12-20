@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- OxygenOS 16 Continuous Superellipse / Squircle Adaptive Icon Mask -->
+    <string name="config_icon_mask" translatable="false">M50,0 C10,0 0,10 0,50 C0,90 10,100 50,100 C90,100 100,90 100,50 C100,10 90,0 50,0 Z</string>
+    <bool name="config_useRoundIcon">false</bool>
+
+    <!-- Default to Pure OLED Dark Mode (UiModeManager.MODE_NIGHT_YES = 2) -->
+    <integer name="config_defaultNightMode">2</integer>
+
+    <!-- Gaussian Window Blur & Rounded Window Chrome Support -->
+    <bool name="config_windowBlurSupported">true</bool>
+    <bool name="config_supportsRoundedCornersOnWindows">true</bool>
+
+    <!-- One Sans Inspired Geometric Neo-Grotesque Typography Defaults -->
+    <string name="config_headlineFontFamily" translatable="false">sans-serif-medium</string>
+    <string name="config_headlineFontFamilyMedium" translatable="false">sans-serif-medium</string>
+    <string name="config_bodyFontFamily" translatable="false">sans-serif</string>
+    <string name="config_bodyFontFamilyMedium" translatable="false">sans-serif-medium</string>
+</resources>

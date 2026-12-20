@@ -1,0 +1,37 @@
+{
+  "schemaVersion": 1,
+  "channel": "oxygen-16-stable",
+  "latestVersion": "16.0.0-mach1",
+  "generatedAt": "2026-12-20T00:00:00Z",
+  "releases": [
+    {
+      "version": "16.0.0-mach1",
+      "codename": "BreakMach",
+      "oxygenParityVersion": "OS16.0",
+      "androidBaseVersion": "16",
+      "gsiUpstream": "aosp-arm64-ab-vanilla",
+      "architecture": "arm64-v8a",
+      "publishedAt": "2026-12-20T00:00:00Z",
+      "artifactName": "concorde-os-16.0.0-mach1-arm64.tar.zst",
+      "downloadUrl": "https://github.com/taezeem14/concorde-os/releases/download/rom-v16.0.0-mach1/concorde-os-16.0.0-mach1-arm64.tar.zst",
+      "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+      "sizeBytes": 0,
+      "uncompressedSizeBytes": 0,
+      "preRooted": true,
+      "rootProvider": "concorde-sud",
+      "includedSuite": [
+        "ConcordeLauncher",
+        "ConcordeSystemUI",
+        "ConcordeSettings",
+        "ConcordeSuperuser",
+        "ConcordeTerminal"
+      ],
+      "changelog": [
+        "Initial ConcordeOS 16.0.0-mach1 (BreakMach) ARM64 GSI release with 1:1 OnePlus OxygenOS 16 visual and motion parity",
+        "Baked-in ConcordeOS System Suite: ConcordeLauncher (Flux Themes 2.0 & Shelf), ConcordeSystemUI (Fluid Cloud & Split Control Center), ConcordeSettings (About Bento Grid & Trinity Engine), ConcordeSuperuser, and ConcordeTerminal",
+        "Pre-rooted container-safe concorde-sud daemon bridged to Fluid Cloud live root approval prompts",
+        "Static priority-999 OxygenOS 16 RRO theme overlay (#000000 OLED canvas, #EB0028 Signature Red, 24dp squircle geometry) and 60fps kinetic boot animation"
+      ]
+    }
+  ]
+}

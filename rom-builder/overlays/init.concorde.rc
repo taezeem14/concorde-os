@@ -1,0 +1,49 @@
+# ==============================================================================
+# ConcordeOS (OxygenOS 16 Edition) — Android Init Service & Socket Definitions
+# Installed at /system/etc/init/init.concorde.rc (0644)
+# ==============================================================================
+
+on post-fs-data
+    mkdir /data/adb 0700 root root
+    mkdir /data/adb/concorde 0700 root root
+    mkdir /data/adb/concorde/modules 0755 root root
+    mkdir /data/adb/concorde/logs 0750 root system
+    mkdir /data/misc/concorde 0770 system system
+    mkdir /data/media/0/ConcordeShare 0775 media_rw media_rw
+    setprop concorde.init.post_fs_data 1
+
+on boot
+    chmod 0755 /system/bin/su
+    chmod 0755 /system/xbin/su
+    chmod 0755 /system/bin/concorde-sud
+    chmod 0755 /system/bin/concorde-info
+    chmod 0755 /system/bin/concorde-bridge-ping
+    setprop sys.concorde.trinity.ready 1
+    setprop sys.concorde.fluid_cloud.ready 1
+    start concorde_sud
+    start concorde_bridged
+
+on property:sys.boot_completed=1
+    mkdir /sdcard/ConcordeShare 0775 media_rw media_rw
+    setprop sys.concorde.share.path /sdcard/ConcordeShare
+    setprop sys.concorde.boot_completed 1
+
+# Container-safe Guest Root Daemon (/dev/socket/concorde_sud.sock)
+# Bridges su requests to ConcordeSuperuser & Host Fluid Cloud live alerts
+service concorde_sud /system/bin/concorde-sud --daemon
+    class core
+    user root
+    group root system shell
+    socket concorde_sud.sock stream 0666 root system
+    setenv CONCORDE_SUD_SOCKET /dev/socket/concorde_sud.sock
+    setenv CONCORDE_CTRL_SOCKET /dev/socket/concorde_ctrl.sock
+    setenv CONCORDE_SHARE_DIR /sdcard/ConcordeShare
+
+# Host <-> Guest IPC Heartbeat, Fluid Cloud & O+ Connect (/sdcard/ConcordeShare) Bridge
+service concorde_bridged /system/bin/concorde-bridge-ping --daemon
+    class late_start
+    user system
+    group system shell media_rw
+    setenv CONCORDE_CTRL_SOCKET /dev/socket/concorde_ctrl.sock
+    setenv CONCORDE_INPUT_SOCKET /dev/socket/concorde_input.sock
+    setenv CONCORDE_SHARE_DIR /sdcard/ConcordeShare

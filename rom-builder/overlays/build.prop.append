@@ -1,0 +1,42 @@
+# ==============================================================================
+# ConcordeOS (OxygenOS 16 Edition) — Guest System Build Properties Overlay
+# Appended to /system/build.prop during GSI repacking
+# ==============================================================================
+
+# ConcordeOS & OxygenOS 16 Parity Branding
+ro.concorde.version=16.0.0-mach1
+ro.concorde.codename=BreakMach
+ro.concorde.channel=oxygen-16-stable
+ro.oxygen.parity.version=OS16.0
+ro.oxygen.version=16.0.0.401(EX01)
+ro.concorde.trinity.enabled=true
+ro.concorde.trinity.default_profile=balanced
+ro.concorde.fluid_cloud.enabled=true
+ro.concorde.flux_themes.version=2.0
+ro.concorde.root.daemon=concorde-sud
+
+# High-Refresh Display & Parallel Processing 2.0 Compositor Hints
+ro.surface_flinger.use_content_detection_for_refresh_rate=true
+persist.sys.concorde.refresh_rate=120
+ro.surface_flinger.set_idle_timer_ms=4000
+ro.surface_flinger.set_touch_timer_ms=200
+ro.surface_flinger.max_frame_buffer_acquired_buffers=3
+ro.surface_flinger.supports_background_blur=1
+ro.launcher.blur.enabled=true
+debug.sf.latch_unsignaled=1
+debug.sf.enable_gl_backpressure=1
+
+# Default OnePlus 15 (CPH2723) / OxygenOS 16 Hardware Identity Profile
+ro.product.system.brand=OnePlus
+ro.product.system.manufacturer=OnePlus
+ro.product.system.model=CPH2723
+ro.product.system.name=CPH2723
+ro.product.system.device=OP5D5BL1
+ro.build.display.id=ConcordeOS 16.0.0 (CPH2723_16.0.0.401(EX01))
+
+# Pure OLED Dark Mode Default & Provisioning Bypass
+ro.config.night_mode=2
+ro.setupwizard.mode=DISABLED
+setupwizard.feature.skip_button_use_mobile_data.carrier1839=true
+persist.sys.usb.config=adb
+ro.adb.secure=0

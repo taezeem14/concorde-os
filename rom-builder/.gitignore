@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+out/
+apks/*.apk
+overlays/rro-oxygen-theme/build/
+*.img
+*.img.xz
+*.img.gz
+*.tar
+*.tar.zst

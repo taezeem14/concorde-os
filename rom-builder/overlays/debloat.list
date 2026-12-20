@@ -1,0 +1,52 @@
+# ==============================================================================
+# ConcordeOS (OxygenOS 16 Edition) — Stock AOSP GSI Debloat Package List
+# Stripped from /system/app, /system/priv-app, /product/app, /product/priv-app,
+# and /system_ext/app during mount_and_patch.sh execution.
+#
+# Retained core AOSP components:
+# - LatinIME (kept so software keyboard input works out-of-the-box)
+# - DocumentsUI, PackageInstaller, PermissionController, ExtServices, WebView
+# ==============================================================================
+
+# Legacy AOSP Launchers (replaced by ConcordeLauncher w/ Flux Themes 2.0 & Shelf)
+Launcher2
+Launcher3
+Launcher3Go
+Launcher3QuickStep
+
+# Provisioning & First-Boot Setup Locks (bypassed for instant VM boot)
+ManagedProvisioning
+OneTimeInitializer
+Provision
+
+# Stock Unstyled AOSP Consumer Apps
+BasicDreams
+BookmarkProvider
+Browser2
+Calendar
+Camera2
+Contacts
+DeskClock
+EasterEgg
+Email
+ExactCalculator
+Exchange2
+Gallery2
+HTMLViewer
+LiveWallpapersPicker
+Messaging
+Music
+MusicFX
+PartnerBookmarksProvider
+PhotoTable
+Protips
+QuickSearchBox
+SoundRecorder
+
+# Telephony / SIM Toolkits & Developer Telemetry Bloat (unused inside VM container)
+SimAppDialog
+Stk
+Tag
+Traceur
+WallpaperPicker
+WallpaperPicker2
