@@ -624,7 +624,7 @@ private fun WaydroidAndroid13Card(
 
             // Honest device & upstream limitations notice
             Surface(
-                shape = OxygenShapes.cardShape,
+                shape = OxygenShapes.groupedCardShape,
                 color = if (api28Warning) {
                     OxygenTheme.colors.warningAmber.copy(alpha = if (OxygenTheme.colors.isDark) 0.14f else 0.10f)
                 } else {
