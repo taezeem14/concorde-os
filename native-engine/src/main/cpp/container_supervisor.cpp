@@ -198,9 +198,11 @@ EngineStatus ContainerSupervisor::initContainer(
         return EngineStatus::RootfsInvalid;
     }
 
-    // Discover Android 10-16 W^X compliant PIE shims extracted into applicationInfo.nativeLibraryDir
+    // Discover Android 9-16 W^X compliant PIE shims extracted into applicationInfo.nativeLibraryDir
     const std::string bootstrapPath = nativeLibDir + "/libconcorde_bootstrap.so";
     const std::string sudPath = nativeLibDir + "/libconcorde_sud.so";
+    const std::string binderPath = nativeLibDir + "/libconcorde_binder.so";
+    const std::string hwcPath = nativeLibDir + "/libconcorde_hwc.so";
     if (::access(bootstrapPath.c_str(), X_OK) != 0) {
         CONCORDE_LOGE("W^X bootstrap shim missing or non-executable: %s (errno=%d)", bootstrapPath.c_str(), errno);
         return EngineStatus::ShimMissing;
@@ -242,6 +244,8 @@ EngineStatus ContainerSupervisor::initContainer(
     ctx->socketDir = socketDir;
     ctx->bootstrapBinPath = bootstrapPath;
     ctx->sudBinPath = (::access(sudPath.c_str(), X_OK) == 0) ? sudPath : "";
+    ctx->binderBinPath = (::access(binderPath.c_str(), X_OK) == 0) ? binderPath : "";
+    ctx->hwcBinPath = (::access(hwcPath.c_str(), X_OK) == 0) ? hwcPath : "";
     ctx->ramLimitMb = static_cast<uint32_t>(ramLimitMb);
     ctx->compositor = std::make_unique<SurfaceCompositor>();
     ctx->ipcBridge = std::make_unique<IpcBridge>();
@@ -336,6 +340,7 @@ EngineStatus ContainerSupervisor::startGuest(
     envStorage.push_back("CONCORDE_CTRL_SOCK=" + ctx->socketDir + "/concorde_ctrl.sock");
     envStorage.push_back("CONCORDE_INPUT_SOCK=" + ctx->socketDir + "/concorde_input.sock");
     envStorage.push_back("CONCORDE_SUD_SOCK=" + ctx->socketDir + "/concorde_sud.sock");
+    envStorage.push_back("CONCORDE_BINDER_SOCK=" + ctx->socketDir + "/concorde_binder.sock");
     envStorage.push_back("CONCORDE_RAM_LIMIT_MB=" + std::to_string(ctx->ramLimitMb));
     envStorage.push_back("ANDROID_ROOT=/system");
     envStorage.push_back("ANDROID_DATA=/data");
@@ -345,6 +350,12 @@ EngineStatus ContainerSupervisor::startGuest(
 
     if (!ctx->sudBinPath.empty()) {
         envStorage.push_back("CONCORDE_SUD_BIN=" + ctx->sudBinPath);
+    }
+    if (!ctx->binderBinPath.empty()) {
+        envStorage.push_back("CONCORDE_BINDER_BIN=" + ctx->binderBinPath);
+    }
+    if (!ctx->hwcBinPath.empty()) {
+        envStorage.push_back("CONCORDE_HWC_BIN=" + ctx->hwcBinPath);
     }
     if (shmFd >= 0) {
         envStorage.push_back("CONCORDE_FB_SHM_FD=" + std::to_string(shmFd));

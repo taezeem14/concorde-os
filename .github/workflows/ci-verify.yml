@@ -102,7 +102,7 @@ jobs:
         with:
           validate-wrappers: false
 
-      - name: Verify C++20 portable shim syntax
+      - name: Verify C++20 runtime shims & run binder IPC smoke test
         run: |
           if command -v g++ >/dev/null 2>&1; then
             g++ -std=c++20 -Wall -Wextra -fsyntax-only \
@@ -111,6 +111,29 @@ jobs:
             g++ -std=c++20 -Wall -Wextra -fsyntax-only \
               -I native-engine/src/main/cpp/include \
               native-engine/src/main/cpp/shims/concorde_sud_main.cpp
+            g++ -std=c++20 -Wall -Wextra -fsyntax-only \
+              -I native-engine/src/main/cpp/include \
+              native-engine/src/main/cpp/shims/concorde_binder_main.cpp
+            g++ -std=c++20 -Wall -Wextra -fsyntax-only \
+              -I native-engine/src/main/cpp/include \
+              native-engine/src/main/cpp/shims/concorde_hwc_main.cpp
+            g++ -std=c++20 -Wall -Wextra -O2 -pthread \
+              -I native-engine/src/main/cpp/include \
+              native-engine/src/main/cpp/shims/concorde_binder_main.cpp \
+              -o /tmp/concorde_binder_host
+            g++ -std=c++20 -Wall -Wextra -O2 -pthread \
+              -I native-engine/src/main/cpp/include \
+              native-engine/tests/runtime_smoke_test.cpp \
+              -o /tmp/runtime_smoke_test
+            /tmp/runtime_smoke_test /tmp/concorde_binder_host
+            g++ -std=c++20 -Wall -Wextra -O2 -pthread \
+              -I native-engine/src/main/cpp/include \
+              native-engine/src/main/cpp/shims/concorde_bootstrap_main.cpp \
+              -o /tmp/concorde_bootstrap_host
+            mkdir -p /tmp/test_rootfs/system/bin
+            printf 'ro.build.version.release=15\nro.product.system.model=CPH2723\nro.concorde.version=16.2.0\n' > /tmp/test_rootfs/system/build.prop
+            /tmp/concorde_bootstrap_host --inspect-rootfs /tmp/test_rootfs
+            rm -rf /tmp/concorde_binder_host /tmp/runtime_smoke_test /tmp/concorde_bootstrap_host /tmp/test_rootfs
           fi
 
       - name: Run unit tests across all modules

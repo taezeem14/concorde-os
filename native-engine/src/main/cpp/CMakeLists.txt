@@ -77,6 +77,62 @@ if(DEFINED CMAKE_LIBRARY_OUTPUT_DIRECTORY AND NOT "${CMAKE_LIBRARY_OUTPUT_DIRECT
 endif()
 
 # ------------------------------------------------------------------------------
+# 2.5 Android 9-16 W^X PIE Executable Shim: libconcorde_binder.so
+# ------------------------------------------------------------------------------
+add_executable(concorde_binder
+    shims/concorde_binder_main.cpp
+)
+
+target_include_directories(concorde_binder PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_compile_options(concorde_binder PRIVATE
+    ${CONCORDE_COMMON_WARNINGS}
+)
+
+set_target_properties(concorde_binder PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "libconcorde_binder.so"
+    SUFFIX ""
+    POSITION_INDEPENDENT_CODE ON
+)
+
+if(DEFINED CMAKE_LIBRARY_OUTPUT_DIRECTORY AND NOT "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}" STREQUAL "")
+    set_target_properties(concorde_binder PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
+    )
+endif()
+
+# ------------------------------------------------------------------------------
+# 2.6 Android 9-16 W^X PIE Executable Shim: libconcorde_hwc.so
+# ------------------------------------------------------------------------------
+add_executable(concorde_hwc
+    shims/concorde_hwc_main.cpp
+)
+
+target_include_directories(concorde_hwc PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/include"
+)
+
+target_compile_options(concorde_hwc PRIVATE
+    ${CONCORDE_COMMON_WARNINGS}
+)
+
+set_target_properties(concorde_hwc PROPERTIES
+    PREFIX ""
+    OUTPUT_NAME "libconcorde_hwc.so"
+    SUFFIX ""
+    POSITION_INDEPENDENT_CODE ON
+)
+
+if(DEFINED CMAKE_LIBRARY_OUTPUT_DIRECTORY AND NOT "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}" STREQUAL "")
+    set_target_properties(concorde_hwc PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}"
+    )
+endif()
+
+# ------------------------------------------------------------------------------
 # 3. Primary JNI Virtualization & Compositor Library: libconcorde_engine.so
 # ------------------------------------------------------------------------------
 add_library(concorde_engine SHARED
@@ -94,15 +150,19 @@ target_compile_options(concorde_engine PRIVATE
     ${CONCORDE_COMMON_WARNINGS}
 )
 
-# Ensure AGP ninja invocations targeting concorde_engine always build both W^X shims.
+# Ensure AGP ninja invocations targeting concorde_engine always build all W^X shims.
 add_dependencies(concorde_engine
     concorde_bootstrap
     concorde_sud
+    concorde_binder
+    concorde_hwc
 )
 
 if(ANDROID)
     target_link_libraries(concorde_bootstrap PRIVATE log)
     target_link_libraries(concorde_sud PRIVATE log)
+    target_link_libraries(concorde_binder PRIVATE log)
+    target_link_libraries(concorde_hwc PRIVATE log)
     target_link_libraries(concorde_engine PRIVATE
         android
         log
@@ -113,10 +173,14 @@ if(ANDROID)
     # 16KB page-size alignment compliance for Android 15 / 16 (OxygenOS 16 flagships)
     target_link_options(concorde_bootstrap PRIVATE "-Wl,-z,max-page-size=16384")
     target_link_options(concorde_sud PRIVATE "-Wl,-z,max-page-size=16384")
+    target_link_options(concorde_binder PRIVATE "-Wl,-z,max-page-size=16384")
+    target_link_options(concorde_hwc PRIVATE "-Wl,-z,max-page-size=16384")
     target_link_options(concorde_engine PRIVATE "-Wl,-z,max-page-size=16384")
 else()
     find_package(Threads REQUIRED)
     target_link_libraries(concorde_bootstrap PRIVATE Threads::Threads)
     target_link_libraries(concorde_sud PRIVATE Threads::Threads)
+    target_link_libraries(concorde_binder PRIVATE Threads::Threads)
+    target_link_libraries(concorde_hwc PRIVATE Threads::Threads)
     target_link_libraries(concorde_engine PRIVATE Threads::Threads)
 endif()

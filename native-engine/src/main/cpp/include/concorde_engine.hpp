@@ -393,6 +393,8 @@ struct VmRuntimeContext {
     std::string                         socketDir;
     std::string                         bootstrapBinPath;
     std::string                         sudBinPath;
+    std::string                         binderBinPath;
+    std::string                         hwcBinPath;
     uint32_t                            ramLimitMb{2048};
 
     mutable std::mutex                  processLifecycleMutex;
