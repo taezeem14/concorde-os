@@ -105,8 +105,28 @@ object SuperuserCatalog {
         policies: List<AppRootPolicy>,
         packageName: String,
         allowed: Boolean,
-    ): List<AppRootPolicy> = policies.map { policy ->
-        if (policy.packageName == packageName) policy.copy(allowed = allowed) else policy
+        uid: Int = 0,
+        label: String = packageName,
+    ): List<AppRootPolicy> {
+        var found = false
+        val updated = policies.map { policy ->
+            if (policy.packageName == packageName) {
+                found = true
+                policy.copy(allowed = allowed)
+            } else {
+                policy
+            }
+        }
+        return if (found) {
+            updated
+        } else {
+            updated + AppRootPolicy(
+                packageName = packageName,
+                label = label,
+                uid = uid,
+                allowed = allowed,
+            )
+        }
     }
 
     fun recordVerdict(

@@ -2,7 +2,10 @@ package com.concorde.os.launcher.ui
 
 import android.content.Context
 import android.content.Intent
+import android.text.format.DateFormat
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.fadeIn
@@ -11,22 +14,29 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
@@ -36,10 +46,12 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
@@ -73,18 +85,22 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -97,7 +113,10 @@ import com.concorde.os.design.components.OxygenHairlineDivider
 import com.concorde.os.design.components.OxygenSwitch
 import com.concorde.os.design.glass.OxygenGlassSurface
 import com.concorde.os.design.motion.fluidCloudSpring
+import com.concorde.os.design.motion.oxygenEntranceReveal
+import com.concorde.os.design.motion.oxygenPressScale
 import com.concorde.os.design.motion.oxygenRubberBandOverscroll
+import com.concorde.os.design.motion.oxygenShimmer
 import com.concorde.os.design.motion.snappySpring
 import com.concorde.os.design.theme.FluxClockFontStyle
 import com.concorde.os.design.theme.OnePlusClockText
@@ -105,6 +124,7 @@ import com.concorde.os.design.theme.OxygenShapes
 import com.concorde.os.design.theme.OxygenSpacing
 import com.concorde.os.design.theme.OxygenTheme
 import com.concorde.os.design.theme.RedOneText
+import com.concorde.os.design.theme.oxygenSemanticText
 import com.concorde.os.launcher.ipc.ConcordeSocketClient
 import com.concorde.os.launcher.model.AppTileSize
 import com.concorde.os.launcher.model.FluxClockLayout
@@ -113,12 +133,15 @@ import com.concorde.os.launcher.model.FluxThemePreset
 import com.concorde.os.launcher.model.InlineAppShortcut
 import com.concorde.os.launcher.model.LauncherAppItem
 import com.concorde.os.launcher.model.LauncherCatalog
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ConcordeLauncherRoot(
     installedApps: List<LauncherAppItem>,
@@ -127,27 +150,53 @@ fun ConcordeLauncherRoot(
     socketClient: ConcordeSocketClient,
 ) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val prefs = remember(context) { context.getSharedPreferences("concorde_launcher_ui", Context.MODE_PRIVATE) }
+    val is24Hour = remember(context) { DateFormat.is24HourFormat(context) }
 
-    var homeApps by remember(installedApps) { mutableStateOf(installedApps) }
+    var homeApps by remember(installedApps) {
+        mutableStateOf(applySavedTilePrefs(installedApps, prefs))
+    }
     var showShelf by remember { mutableStateOf(false) }
     var showDrawer by remember { mutableStateOf(false) }
     var showSidebar by remember { mutableStateOf(false) }
     var showFluxEditor by remember { mutableStateOf(false) }
     var shortcutPickerTargetId by remember { mutableStateOf<String?>(null) }
-    var quickNote by remember { mutableStateOf("ConcordeOS 16 • Virtual core primed at 120 Hz") }
-    var currentTime by remember { mutableStateOf(formatTimeNow()) }
+    var quickNote by remember {
+        mutableStateOf(prefs.getString("quick_note", "ConcordeOS 16 • Virtual core primed at 120 Hz").orEmpty())
+    }
+    var currentTime by remember(is24Hour) { mutableStateOf(formatTimeNow(is24Hour)) }
     var currentDate by remember { mutableStateOf(formatDateNow()) }
-    val bridgeConnected = remember { socketClient.isSocketAvailable() }
+    var bridgeConnected by remember { mutableStateOf(false) }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(socketClient) {
+        bridgeConnected = withContext(Dispatchers.IO) { socketClient.isSocketAvailable() }
+    }
+
+    LaunchedEffect(is24Hour) {
         while (true) {
-            currentTime = formatTimeNow()
+            currentTime = formatTimeNow(is24Hour)
             currentDate = formatDateNow()
-            delay(15_000L)
+            val now = System.currentTimeMillis()
+            val delayMs = (60_000L - (now % 60_000L)).coerceIn(1_000L, 60_000L)
+            delay(delayMs)
         }
     }
 
+    // Priority BackHandler for overlays & dialogs
+    BackHandler(
+        enabled = showFluxEditor || shortcutPickerTargetId != null || showSidebar || showDrawer || showShelf,
+    ) {
+        when {
+            showFluxEditor -> showFluxEditor = false
+            shortcutPickerTargetId != null -> shortcutPickerTargetId = null
+            showSidebar -> showSidebar = false
+            showDrawer -> showDrawer = false
+            showShelf -> showShelf = false
+        }
+    }
+
+    val swipeThresholdPx = remember(density) { with(density) { 42.dp.toPx() } }
     val preset = fluxConfig.preset
     val bgBrush = remember(preset) {
         Brush.verticalGradient(
@@ -159,16 +208,16 @@ fun ConcordeLauncherRoot(
         modifier = Modifier
             .fillMaxSize()
             .background(bgBrush)
-            .pointerInput(Unit) {
+            .pointerInput(swipeThresholdPx, showShelf, showDrawer) {
                 var cumulativeY = 0f
                 detectVerticalDragGestures(
                     onDragStart = { cumulativeY = 0f },
                     onVerticalDrag = { _, dragAmount ->
                         cumulativeY += dragAmount
-                        if (cumulativeY > 110f && !showShelf && !showDrawer) {
+                        if (cumulativeY > swipeThresholdPx && !showShelf && !showDrawer) {
                             showShelf = true
                             cumulativeY = 0f
-                        } else if (cumulativeY < -110f && !showShelf && !showDrawer) {
+                        } else if (cumulativeY < -swipeThresholdPx && !showShelf && !showDrawer) {
                             showDrawer = true
                             cumulativeY = 0f
                         }
@@ -176,7 +225,7 @@ fun ConcordeLauncherRoot(
                 )
             },
     ) {
-        // Subtle radial ambient depth bloom behind Red-1 clock
+        // Ambient depth bloom behind Red-1 clock
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -197,42 +246,42 @@ fun ConcordeLauncherRoot(
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .displayCutoutPadding()
                 .padding(horizontal = OxygenSpacing.screenGutter),
         ) {
             Spacer(modifier = Modifier.height(10.dp))
 
-            // Top Flux control chips
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically,
+            // Top Flux control chips (360dp-safe wrapping)
+            FlowRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .oxygenEntranceReveal(index = 0, replayKey = "launcher_chips"),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 GlassChipButton(
                     icon = Icons.Rounded.WbSunny,
                     label = "Shelf",
                     onClick = { showShelf = true },
                 )
-
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    GlassChipButton(
-                        icon = Icons.Rounded.Palette,
-                        label = "Flux 2.0",
-                        accent = preset.accentColor,
-                        onClick = { showFluxEditor = true },
-                    )
-                    GlassChipButton(
-                        icon = Icons.Rounded.DarkMode,
-                        label = if (fluxConfig.autoDarkIcons) "Dark Icons" else "Color Icons",
-                        onClick = {
-                            onFluxConfigChange(
-                                fluxConfig.copy(autoDarkIcons = !fluxConfig.autoDarkIcons),
-                            )
-                        },
-                    )
-                }
+                GlassChipButton(
+                    icon = Icons.Rounded.Palette,
+                    label = "Flux 2.0",
+                    accent = preset.accentColor,
+                    onClick = { showFluxEditor = true },
+                )
+                GlassChipButton(
+                    icon = Icons.Rounded.DarkMode,
+                    label = if (fluxConfig.autoDarkIcons) "Dark Icons" else "Color Icons",
+                    onClick = {
+                        onFluxConfigChange(
+                            fluxConfig.copy(autoDarkIcons = !fluxConfig.autoDarkIcons),
+                        )
+                    },
+                )
             }
 
-            Spacer(modifier = Modifier.height(22.dp))
+            Spacer(modifier = Modifier.height(20.dp))
 
             // Flux Themes 2.0 Red-1 Clock
             FluxClockHeader(
@@ -242,6 +291,7 @@ fun ConcordeLauncherRoot(
                 fontStyle = fluxConfig.clockFontStyle,
                 accentColor = preset.accentColor,
                 bridgeConnected = bridgeConnected,
+                modifier = Modifier.oxygenEntranceReveal(index = 1, replayKey = "launcher_clock"),
                 onCycleLayout = {
                     val all = FluxClockLayout.entries
                     val next = all[(all.indexOf(fluxConfig.clockLayout) + 1) % all.size]
@@ -249,15 +299,23 @@ fun ConcordeLauncherRoot(
                 },
             )
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
-            // Quick widgets strip
+            // Quick widgets strip with subtle shimmer
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .oxygenEntranceReveal(index = 2, replayKey = "launcher_widgets"),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
                 OxygenGlassSurface(
-                    modifier = Modifier.weight(1f),
+                    modifier = Modifier
+                        .weight(1f)
+                        .oxygenShimmer(
+                            enabled = bridgeConnected,
+                            highlightColor = Color.White.copy(alpha = 0.08f),
+                            durationMs = 2600,
+                        ),
                     shape = RoundedCornerShape(18.dp),
                     blurRadius = 20.dp,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
@@ -267,6 +325,8 @@ fun ConcordeLauncherRoot(
                             text = "TRINITY RAM",
                             style = OxygenTheme.typography.labelSmall,
                             color = OxygenTheme.colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         RedOneText(
@@ -274,15 +334,20 @@ fun ConcordeLauncherRoot(
                             style = OxygenTheme.typography.titleMedium,
                             baseColor = OxygenTheme.colors.textPrimary,
                             redColor = OxygenTheme.colors.signatureRed,
+                            maxLines = 1,
                         )
                     }
                 }
+                val shellInteraction = remember { MutableInteractionSource() }
                 OxygenGlassSurface(
                     modifier = Modifier
                         .weight(1f)
-                        .clickable {
-                            launchShortcut(context, InlineAppShortcut.NEW_ROOT_SHELL)
-                        },
+                        .oxygenPressScale(shellInteraction, pressedScale = 0.96f)
+                        .clip(RoundedCornerShape(18.dp))
+                        .clickable(
+                            interactionSource = shellInteraction,
+                            indication = null,
+                        ) { launchShortcut(context, InlineAppShortcut.NEW_ROOT_SHELL) },
                     shape = RoundedCornerShape(18.dp),
                     blurRadius = 20.dp,
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 12.dp),
@@ -292,13 +357,15 @@ fun ConcordeLauncherRoot(
                             text = "QUICK SHELL",
                             style = OxygenTheme.typography.labelSmall,
                             color = OxygenTheme.colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Spacer(modifier = Modifier.height(4.dp))
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
                                 imageVector = Icons.Rounded.Terminal,
                                 contentDescription = null,
-                                tint = OxygenTheme.colors.signatureRed,
+                                tint = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark),
                                 modifier = Modifier.size(16.dp),
                             )
                             Spacer(modifier = Modifier.width(6.dp))
@@ -307,18 +374,20 @@ fun ConcordeLauncherRoot(
                                 style = OxygenTheme.typography.titleMedium,
                                 color = OxygenTheme.colors.textPrimary,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                 }
             }
 
-            Spacer(modifier = Modifier.height(18.dp))
+            Spacer(modifier = Modifier.height(16.dp))
 
             // Scrollable Resizable Icon Grid
             Column(
                 modifier = Modifier
                     .weight(1f)
+                    .oxygenEntranceReveal(index = 3, replayKey = "launcher_grid")
                     .oxygenRubberBandOverscroll()
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -329,7 +398,13 @@ fun ConcordeLauncherRoot(
                     onLaunchApp = { app -> launchApp(context, app) },
                     onResizeApp = { appId ->
                         homeApps = homeApps.map { item ->
-                            if (item.id == appId) item.copy(tileSize = item.tileSize.nextSize()) else item
+                            if (item.id == appId) {
+                                val next = item.tileSize.nextSize()
+                                prefs.edit().putString("size_$appId", next.name).apply()
+                                item.copy(tileSize = next)
+                            } else {
+                                item
+                            }
                         }
                     },
                     onOpenShortcutPicker = { appId -> shortcutPickerTargetId = appId },
@@ -342,6 +417,7 @@ fun ConcordeLauncherRoot(
             OxygenGlassSurface(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .oxygenEntranceReveal(index = 4, replayKey = "launcher_dock")
                     .padding(bottom = 10.dp),
                 shape = RoundedCornerShape(28.dp),
                 blurRadius = 28.dp,
@@ -363,9 +439,11 @@ fun ConcordeLauncherRoot(
                             onClick = { launchApp(context, app) },
                         )
                     }
+                    val drawerBtnInteraction = remember { MutableInteractionSource() }
                     Box(
                         modifier = Modifier
                             .size(48.dp)
+                            .oxygenPressScale(drawerBtnInteraction, pressedScale = 0.90f)
                             .clip(RoundedCornerShape(16.dp))
                             .background(OxygenTheme.colors.signatureRed.copy(alpha = 0.20f))
                             .border(
@@ -373,7 +451,10 @@ fun ConcordeLauncherRoot(
                                 OxygenTheme.colors.signatureRed.copy(alpha = 0.45f),
                                 RoundedCornerShape(16.dp),
                             )
-                            .clickable { showDrawer = true },
+                            .clickable(
+                                interactionSource = drawerBtnInteraction,
+                                indication = null,
+                            ) { showDrawer = true },
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
@@ -386,13 +467,16 @@ fun ConcordeLauncherRoot(
             }
         }
 
-        // Smart Sidebar right-edge handle
+        // Smart Sidebar right-edge handle with system gesture exclusion
+        val handleInteraction = remember { MutableInteractionSource() }
         Box(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
+                .systemGestureExclusion()
                 .padding(end = 2.dp)
-                .width(18.dp)
-                .height(88.dp)
+                .width(22.dp)
+                .height(92.dp)
+                .oxygenPressScale(handleInteraction, pressedScale = 0.92f)
                 .clip(RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp))
                 .background(OxygenTheme.colors.frostedGlass)
                 .border(
@@ -400,7 +484,10 @@ fun ConcordeLauncherRoot(
                     color = OxygenTheme.colors.glassSpecularBorder,
                     shape = RoundedCornerShape(topStart = 12.dp, bottomStart = 12.dp),
                 )
-                .clickable { showSidebar = true },
+                .clickable(
+                    interactionSource = handleInteraction,
+                    indication = null,
+                ) { showSidebar = true },
             contentAlignment = Alignment.Center,
         ) {
             Icon(
@@ -422,7 +509,10 @@ fun ConcordeLauncherRoot(
                 dateText = currentDate,
                 fontStyle = fluxConfig.clockFontStyle,
                 quickNote = quickNote,
-                onQuickNoteChange = { quickNote = it },
+                onQuickNoteChange = { updated ->
+                    quickNote = updated
+                    prefs.edit().putString("quick_note", updated).apply()
+                },
                 onRunShortcut = { shortcut -> launchShortcut(context, shortcut) },
                 onDismiss = { showShelf = false },
             )
@@ -457,20 +547,24 @@ fun ConcordeLauncherRoot(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(Color.Black.copy(alpha = 0.25f))
+                    .background(Color.Black.copy(alpha = 0.28f))
                     .clickable { showSidebar = false },
                 contentAlignment = Alignment.CenterEnd,
             ) {
                 OxygenGlassSurface(
                     modifier = Modifier
-                        .padding(end = 12.dp)
-                        .width(126.dp)
-                        .clickable(enabled = false) {},
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(end = 12.dp, top = 12.dp, bottom = 12.dp)
+                        .width(136.dp)
+                        .consumeTaps(),
                     shape = RoundedCornerShape(28.dp),
                     blurRadius = 30.dp,
                     contentPadding = PaddingValues(12.dp),
                 ) {
                     Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
                         horizontalAlignment = Alignment.CenterHorizontally,
                         verticalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -484,22 +578,28 @@ fun ConcordeLauncherRoot(
                                 style = OxygenTheme.typography.labelSmall,
                                 color = OxygenTheme.colors.textSecondary,
                             )
-                            Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = "Close",
-                                tint = OxygenTheme.colors.textSecondary,
-                                modifier = Modifier
-                                    .size(16.dp)
-                                    .clickable { showSidebar = false },
-                            )
+                            IconButton(
+                                onClick = { showSidebar = false },
+                                modifier = Modifier.size(32.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Close,
+                                    contentDescription = "Close Sidebar",
+                                    tint = OxygenTheme.colors.textSecondary,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                            }
                         }
                         homeApps.filter { it.isBuiltInSuite }.forEach { app ->
+                            val itemInteraction = remember { MutableInteractionSource() }
                             Column(
                                 horizontalAlignment = Alignment.CenterHorizontally,
-                                modifier = Modifier.clickable {
-                                    showSidebar = false
-                                    launchApp(context, app)
-                                },
+                                modifier = Modifier
+                                    .oxygenPressScale(itemInteraction, pressedScale = 0.92f)
+                                    .clickable(interactionSource = itemInteraction, indication = null) {
+                                        showSidebar = false
+                                        launchApp(context, app)
+                                    },
                             ) {
                                 AutoDarkAppIcon(
                                     label = app.label,
@@ -536,7 +636,8 @@ fun ConcordeLauncherRoot(
                                     color = OxygenTheme.colors.textPrimary,
                                     textAlign = TextAlign.Center,
                                     maxLines = 1,
-                                    modifier = Modifier.padding(vertical = 6.dp, horizontal = 6.dp),
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 6.dp),
                                 )
                             }
                         }
@@ -559,7 +660,10 @@ fun ConcordeLauncherRoot(
                     )
                 },
                 text = {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(
+                        modifier = Modifier.verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
                         InlineAppShortcut.entries.forEach { shortcut ->
                             val alreadyPinned = shortcutTarget.pinnedShortcuts.contains(shortcut)
                             Surface(
@@ -579,6 +683,9 @@ fun ConcordeLauncherRoot(
                                             } else {
                                                 (app.pinnedShortcuts + shortcut).take(3)
                                             }
+                                            prefs.edit()
+                                                .putString("shortcuts_${app.id}", updated.joinToString(",") { it.id })
+                                                .apply()
                                             app.copy(pinnedShortcuts = updated)
                                         }
                                         shortcutPickerTargetId = null
@@ -593,14 +700,18 @@ fun ConcordeLauncherRoot(
                                         text = shortcut.label,
                                         color = OxygenTheme.colors.textPrimary,
                                         style = OxygenTheme.typography.bodyMedium,
+                                        modifier = Modifier.weight(1f),
                                     )
                                     Text(
                                         text = if (alreadyPinned) "Pinned" else "+ Pin",
-                                        color = if (alreadyPinned) {
-                                            OxygenTheme.colors.signatureRed
-                                        } else {
-                                            OxygenTheme.colors.oxygenBlue
-                                        },
+                                        color = oxygenSemanticText(
+                                            if (alreadyPinned) {
+                                                OxygenTheme.colors.signatureRed
+                                            } else {
+                                                OxygenTheme.colors.oxygenBlue
+                                            },
+                                            OxygenTheme.colors.isDark,
+                                        ),
                                         style = OxygenTheme.typography.labelMedium,
                                     )
                                 }
@@ -610,7 +721,10 @@ fun ConcordeLauncherRoot(
                 },
                 confirmButton = {
                     TextButton(onClick = { shortcutPickerTargetId = null }) {
-                        Text("Done", color = OxygenTheme.colors.signatureRed)
+                        Text(
+                            "Done",
+                            color = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark),
+                        )
                     }
                 },
             )
@@ -621,12 +735,7 @@ fun ConcordeLauncherRoot(
             FluxThemeEditorDialog(
                 config = fluxConfig,
                 onUpdate = { next -> onFluxConfigChange(next) },
-                onDismiss = {
-                    showFluxEditor = false
-                    scope.launch {
-                        // Gracefully inform host bridge if present
-                    }
-                },
+                onDismiss = { showFluxEditor = false },
             )
         }
     }
@@ -640,15 +749,16 @@ private fun FluxClockHeader(
     fontStyle: FluxClockFontStyle,
     accentColor: Color,
     bridgeConnected: Boolean,
+    modifier: Modifier = Modifier,
     onCycleLayout: () -> Unit,
 ) {
     val clockSize = when (layout) {
-        FluxClockLayout.STRETCHED -> 72.sp
-        FluxClockLayout.ASYMMETRIC -> 62.sp
-        FluxClockLayout.MINIMALIST -> 48.sp
+        FluxClockLayout.STRETCHED -> 68.sp
+        FluxClockLayout.ASYMMETRIC -> 58.sp
+        FluxClockLayout.MINIMALIST -> 46.sp
     }
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onCycleLayout),
         horizontalAlignment = when (layout) {
@@ -657,14 +767,20 @@ private fun FluxClockHeader(
             FluxClockLayout.MINIMALIST -> Alignment.CenterHorizontally
         },
     ) {
-        OnePlusClockText(
-            timeText = timeText,
-            fontSize = clockSize,
-            fontStyle = fontStyle,
-            baseColor = OxygenTheme.colors.textPrimary,
-            redColor = accentColor,
-            fontWeight = if (layout == FluxClockLayout.STRETCHED) FontWeight.Thin else FontWeight.Light,
-        )
+        AnimatedContent(
+            targetState = Triple(timeText, layout, fontStyle),
+            transitionSpec = { fadeIn() togetherWith fadeOut() },
+            label = "FluxClockMorph",
+        ) { (time, _, style) ->
+            OnePlusClockText(
+                timeText = time,
+                fontSize = clockSize,
+                fontStyle = style,
+                baseColor = OxygenTheme.colors.textPrimary,
+                redColor = accentColor,
+                fontWeight = if (layout == FluxClockLayout.STRETCHED) FontWeight.Thin else FontWeight.Light,
+            )
+        }
         Spacer(modifier = Modifier.height(2.dp))
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -702,7 +818,6 @@ private fun ResizableAppGrid(
     onOpenShortcutPicker: (String) -> Unit,
     onRunShortcut: (InlineAppShortcut) -> Unit,
 ) {
-    // Pack tiles cleanly into 4-column rows respecting 1x1, 1x2, and 2x2 spans
     val rows = remember(apps) { packIntoRows(apps, maxCols = 4) }
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         rows.forEach { rowItems ->
@@ -746,18 +861,22 @@ private fun ResizableAppTile(
     val tileHeight by animateDpAsState(
         targetValue = when (app.tileSize) {
             AppTileSize.ONE_BY_ONE -> 96.dp
-            AppTileSize.ONE_BY_TWO -> 96.dp
-            AppTileSize.TWO_BY_TWO -> 162.dp
+            AppTileSize.ONE_BY_TWO -> 108.dp
+            AppTileSize.TWO_BY_TWO -> 168.dp
         },
         animationSpec = snappySpring(),
         label = "TileHeight",
     )
+    val tileInteraction = remember { MutableInteractionSource() }
 
     if (app.tileSize == AppTileSize.ONE_BY_ONE) {
         Column(
             modifier = modifier
                 .height(tileHeight)
+                .oxygenPressScale(tileInteraction, pressedScale = 0.92f)
                 .combinedClickable(
+                    interactionSource = tileInteraction,
+                    indication = null,
                     onClick = onLaunch,
                     onLongClick = onResize,
                 ),
@@ -775,8 +894,8 @@ private fun ResizableAppTile(
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = 4.dp, y = (-4).dp)
-                        .size(18.dp)
+                        .offset(x = 6.dp, y = (-6).dp)
+                        .size(22.dp)
                         .clip(CircleShape)
                         .background(OxygenTheme.colors.elevatedCard)
                         .border(0.5.dp, OxygenTheme.colors.hairlineDivider, CircleShape)
@@ -787,7 +906,7 @@ private fun ResizableAppTile(
                         imageVector = Icons.Rounded.AspectRatio,
                         contentDescription = "Resize tile",
                         tint = OxygenTheme.colors.textSecondary,
-                        modifier = Modifier.size(10.dp),
+                        modifier = Modifier.size(11.dp),
                     )
                 }
             }
@@ -804,7 +923,10 @@ private fun ResizableAppTile(
         OxygenGlassSurface(
             modifier = modifier
                 .height(tileHeight)
+                .oxygenPressScale(tileInteraction, pressedScale = 0.97f)
                 .combinedClickable(
+                    interactionSource = tileInteraction,
+                    indication = null,
                     onClick = onLaunch,
                     onLongClick = onResize,
                 ),
@@ -819,100 +941,102 @@ private fun ResizableAppTile(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.weight(1f),
-                    ) {
-                        AutoDarkAppIcon(
-                            label = app.label,
-                            icon = resolveIcon(app.packageName),
-                            accentColor = app.accentColor,
-                            autoDarkEnabled = autoDarkIcons,
-                            tileSize = 38.dp,
-                            cornerRadius = 12.dp,
+                    AutoDarkAppIcon(
+                        label = app.label,
+                        icon = resolveIcon(app.packageName),
+                        accentColor = app.accentColor,
+                        autoDarkEnabled = autoDarkIcons,
+                        tileSize = 36.dp,
+                        cornerRadius = 11.dp,
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = app.label,
+                            style = OxygenTheme.typography.titleSmall,
+                            color = OxygenTheme.colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = app.label,
-                                style = OxygenTheme.typography.titleSmall,
-                                color = OxygenTheme.colors.textPrimary,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                text = app.tileSize.label,
-                                style = OxygenTheme.typography.labelSmall,
-                                color = OxygenTheme.colors.textTertiary,
-                            )
-                        }
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(OxygenTheme.colors.secondaryContainer)
-                                .clickable(onClick = onAddShortcut),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Add,
-                                contentDescription = "Pin shortcut",
-                                tint = OxygenTheme.colors.textPrimary,
-                                modifier = Modifier.size(14.dp),
-                            )
-                        }
-                        Box(
-                            modifier = Modifier
-                                .size(24.dp)
-                                .clip(CircleShape)
-                                .background(OxygenTheme.colors.secondaryContainer)
-                                .clickable(onClick = onResize),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.AspectRatio,
-                                contentDescription = "Resize tile",
-                                tint = OxygenTheme.colors.textSecondary,
-                                modifier = Modifier.size(12.dp),
-                            )
-                        }
+                        Text(
+                            text = app.tileSize.label,
+                            style = OxygenTheme.typography.labelSmall,
+                            color = OxygenTheme.colors.textTertiary,
+                            maxLines = 1,
+                        )
                     }
                 }
 
-                // Inline pinned shortcut pills
-                if (app.pinnedShortcuts.isNotEmpty()) {
-                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        app.pinnedShortcuts.take(if (app.tileSize == AppTileSize.TWO_BY_TWO) 3 else 1)
-                            .forEach { shortcut ->
-                                Surface(
-                                    shape = CircleShape,
-                                    color = app.accentColor.copy(alpha = 0.20f),
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .clickable { onRunShortcut(shortcut) },
-                                ) {
-                                    Text(
-                                        text = shortcut.label,
-                                        style = OxygenTheme.typography.labelSmall,
-                                        color = OxygenTheme.colors.textPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp),
-                                    )
-                                }
+                // Bottom row: shortcut chip + clean action buttons (never crowding title)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (app.pinnedShortcuts.isNotEmpty()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                app.pinnedShortcuts.take(if (app.tileSize == AppTileSize.TWO_BY_TWO) 3 else 1)
+                                    .forEach { shortcut ->
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = app.accentColor.copy(alpha = 0.20f),
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clickable { onRunShortcut(shortcut) },
+                                        ) {
+                                            Text(
+                                                text = shortcut.label,
+                                                style = OxygenTheme.typography.labelSmall,
+                                                color = OxygenTheme.colors.textPrimary,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                            )
+                                        }
+                                    }
                             }
+                        } else {
+                            Text(
+                                text = "Pin shortcut",
+                                style = OxygenTheme.typography.labelSmall,
+                                color = OxygenTheme.colors.textTertiary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                } else {
-                    Text(
-                        text = "Tap + to pin shortcut",
-                        style = OxygenTheme.typography.labelSmall,
-                        color = OxygenTheme.colors.textTertiary,
-                        maxLines = 1,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(OxygenTheme.colors.secondaryContainer)
+                            .clickable(onClick = onAddShortcut),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Add,
+                            contentDescription = "Pin shortcut",
+                            tint = OxygenTheme.colors.textPrimary,
+                            modifier = Modifier.size(15.dp),
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(28.dp)
+                            .clip(CircleShape)
+                            .background(OxygenTheme.colors.secondaryContainer)
+                            .clickable(onClick = onResize),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AspectRatio,
+                            contentDescription = "Resize tile",
+                            tint = OxygenTheme.colors.textSecondary,
+                            modifier = Modifier.size(13.dp),
+                        )
+                    }
                 }
             }
         }
@@ -929,21 +1053,42 @@ private fun ConcordeShelfOverlay(
     onRunShortcut: (InlineAppShortcut) -> Unit,
     onDismiss: () -> Unit,
 ) {
+    val density = LocalDensity.current
+    val dismissThresholdPx = remember(density) { with(density) { 64.dp.toPx() } }
+    val scrollState = rememberScrollState()
+
     OxygenGlassSurface(
         modifier = Modifier
             .fillMaxSize()
-            .clickable(enabled = false) {},
+            .consumeTaps()
+            .pointerInput(dismissThresholdPx, scrollState.value) {
+                var upDrag = 0f
+                detectVerticalDragGestures(
+                    onDragStart = { upDrag = 0f },
+                    onVerticalDrag = { _, dragAmount ->
+                        if (scrollState.value == 0 && dragAmount < 0f) {
+                            upDrag += -dragAmount
+                            if (upDrag > dismissThresholdPx) {
+                                upDrag = 0f
+                                onDismiss()
+                            }
+                        }
+                    },
+                )
+            },
         shape = RoundedCornerShape(0.dp),
         blurRadius = 32.dp,
-        glassColor = OxygenTheme.colors.canvas.copy(alpha = 0.88f),
+        glassColor = OxygenTheme.colors.canvas.copy(alpha = 0.90f),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .displayCutoutPadding()
+                .imePadding()
                 .padding(horizontal = OxygenSpacing.screenGutter)
-                .verticalScroll(rememberScrollState()),
+                .verticalScroll(scrollState),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Spacer(modifier = Modifier.height(8.dp))
@@ -975,10 +1120,10 @@ private fun ConcordeShelfOverlay(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         OnePlusClockText(
                             timeText = timeText,
-                            fontSize = 48.sp,
+                            fontSize = 44.sp,
                             fontStyle = fontStyle,
                         )
                         RedOneText(
@@ -991,7 +1136,7 @@ private fun ConcordeShelfOverlay(
                         Icon(
                             imageVector = Icons.Rounded.WbSunny,
                             contentDescription = "Weather",
-                            tint = OxygenTheme.colors.warningAmber,
+                            tint = oxygenSemanticText(OxygenTheme.colors.warningAmber, OxygenTheme.colors.isDark),
                             modifier = Modifier.size(28.dp),
                         )
                         Spacer(modifier = Modifier.height(4.dp))
@@ -1009,7 +1154,6 @@ private fun ConcordeShelfOverlay(
                 }
             }
 
-            // Trinity Engine RAM/Storage widget
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1019,7 +1163,7 @@ private fun ConcordeShelfOverlay(
                     value = "8.1 / 12 GB",
                     subtitle = "+8 GB Virtual RAM Ready",
                     icon = Icons.Rounded.Memory,
-                    accentColor = OxygenTheme.colors.trinityEmerald,
+                    accentColor = oxygenSemanticText(OxygenTheme.colors.trinityEmerald, OxygenTheme.colors.isDark),
                     progress = 0.67f,
                     modifier = Modifier.weight(1f),
                 )
@@ -1028,13 +1172,12 @@ private fun ConcordeShelfOverlay(
                     value = "41 / 256 GB",
                     subtitle = "ROM Vitalized",
                     icon = Icons.Rounded.Folder,
-                    accentColor = OxygenTheme.colors.oxygenBlue,
+                    accentColor = oxygenSemanticText(OxygenTheme.colors.oxygenBlue, OxygenTheme.colors.isDark),
                     progress = 0.16f,
                     modifier = Modifier.weight(1f),
                 )
             }
 
-            // Quick Notes card
             OxygenGroupedCard(sectionTitle = "Quick Notes") {
                 OutlinedTextField(
                     value = quickNote,
@@ -1046,7 +1189,7 @@ private fun ConcordeShelfOverlay(
                         Icon(
                             imageVector = Icons.Rounded.EditNote,
                             contentDescription = null,
-                            tint = OxygenTheme.colors.warningAmber,
+                            tint = oxygenSemanticText(OxygenTheme.colors.warningAmber, OxygenTheme.colors.isDark),
                         )
                     },
                     placeholder = { Text("Jot something down...") },
@@ -1060,18 +1203,18 @@ private fun ConcordeShelfOverlay(
                 )
             }
 
-            // Toolbox shortcuts
             OxygenGroupedCard(sectionTitle = "Toolbox Shortcuts") {
                 InlineAppShortcut.entries.forEachIndexed { idx, shortcut ->
                     if (idx > 0) OxygenHairlineDivider()
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .heightIn(min = 48.dp)
                             .clickable {
                                 onDismiss()
                                 onRunShortcut(shortcut)
                             }
-                            .padding(vertical = 13.dp),
+                            .padding(vertical = 12.dp),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1079,11 +1222,12 @@ private fun ConcordeShelfOverlay(
                             text = shortcut.label,
                             style = OxygenTheme.typography.bodyLarge,
                             color = OxygenTheme.colors.textPrimary,
+                            modifier = Modifier.weight(1f),
                         )
                         Text(
                             text = "Launch",
                             style = OxygenTheme.typography.labelMedium,
-                            color = OxygenTheme.colors.signatureRed,
+                            color = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark),
                         )
                     }
                 }
@@ -1108,32 +1252,70 @@ private fun FluidAppDrawerOverlay(
     val listState = rememberLazyListState()
     val scope = rememberCoroutineScope()
     var activeLetter by remember { mutableStateOf<Char?>(null) }
+    var railHeightPx by remember { mutableFloatStateOf(1f) }
+    val density = LocalDensity.current
+    val dismissThresholdPx = remember(density) { with(density) { 64.dp.toPx() } }
+
+    fun jumpToLetter(letter: Char) {
+        activeLetter = letter
+        val idx = if (letter == '#') {
+            filtered.indexOfFirst { it.sortLetter == '#' }
+        } else {
+            filtered.indexOfFirst { it.sortLetter != '#' && it.sortLetter >= letter }
+                .takeIf { it >= 0 }
+                ?: filtered.indexOfFirst { it.sortLetter == '#' }
+        }
+        if (idx >= 0) {
+            scope.launch { listState.animateScrollToItem(idx) }
+        }
+    }
 
     OxygenGlassSurface(
-        modifier = Modifier.fillMaxSize(),
+        modifier = Modifier
+            .fillMaxSize()
+            .consumeTaps(),
         shape = RoundedCornerShape(0.dp),
         blurRadius = 32.dp,
-        glassColor = OxygenTheme.colors.canvas.copy(alpha = 0.92f),
+        glassColor = OxygenTheme.colors.canvas.copy(alpha = 0.94f),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
-                .navigationBarsPadding(),
+                .navigationBarsPadding()
+                .displayCutoutPadding()
+                .imePadding(),
         ) {
-            // Drawer Header
+            // Drawer Header (swipe down on header to dismiss)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
+                    .pointerInput(dismissThresholdPx) {
+                        var downDrag = 0f
+                        detectVerticalDragGestures(
+                            onDragStart = { downDrag = 0f },
+                            onVerticalDrag = { _, dragAmount ->
+                                if (dragAmount > 0f) {
+                                    downDrag += dragAmount
+                                    if (downDrag > dismissThresholdPx) {
+                                        downDrag = 0f
+                                        onDismiss()
+                                    }
+                                }
+                            },
+                        )
+                    }
                     .padding(horizontal = OxygenSpacing.screenGutter, vertical = 10.dp),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "All Apps",
                         style = OxygenTheme.typography.headlineSmall,
                         color = OxygenTheme.colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = "${filtered.size} items • Fluid Drawer",
@@ -1143,7 +1325,7 @@ private fun FluidAppDrawerOverlay(
                 }
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
                     Text(
                         text = "Auto Dark",
@@ -1167,79 +1349,125 @@ private fun FluidAppDrawerOverlay(
 
             // App list + A-Z scrub rail
             Box(modifier = Modifier.weight(1f)) {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(start = OxygenSpacing.screenGutter, end = 34.dp)
-                        .oxygenRubberBandOverscroll(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
-                ) {
-                    items(filtered, key = { it.id }) { app ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(16.dp))
-                                .clickable { onLaunchApp(app) }
-                                .padding(vertical = 8.dp, horizontal = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            AutoDarkAppIcon(
-                                label = app.label,
-                                icon = resolveIcon(app.packageName),
-                                accentColor = app.accentColor,
-                                autoDarkEnabled = autoDarkIcons,
-                                tileSize = 46.dp,
-                            )
-                            Spacer(modifier = Modifier.width(14.dp))
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = app.label,
-                                    style = OxygenTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
-                                    color = OxygenTheme.colors.textPrimary,
-                                    maxLines = 1,
+                if (filtered.isEmpty()) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Search,
+                            contentDescription = null,
+                            tint = OxygenTheme.colors.textTertiary,
+                            modifier = Modifier.size(36.dp),
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "No apps match \"$searchQuery\"",
+                            style = OxygenTheme.typography.titleSmall,
+                            color = OxygenTheme.colors.textPrimary,
+                            textAlign = TextAlign.Center,
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Try a shorter prefix or clear your query.",
+                            style = OxygenTheme.typography.bodySmall,
+                            color = OxygenTheme.colors.textSecondary,
+                            textAlign = TextAlign.Center,
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(start = OxygenSpacing.screenGutter, end = 36.dp)
+                            .oxygenRubberBandOverscroll(),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        itemsIndexed(filtered, key = { _, app -> app.id }) { idx, app ->
+                            val rowInteraction = remember { MutableInteractionSource() }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .oxygenEntranceReveal(index = idx.coerceAtMost(8), staggerMs = 24L, replayKey = searchQuery)
+                                    .oxygenPressScale(rowInteraction, pressedScale = 0.97f)
+                                    .clip(RoundedCornerShape(16.dp))
+                                    .clickable(interactionSource = rowInteraction, indication = null) {
+                                        onLaunchApp(app)
+                                    }
+                                    .padding(vertical = 8.dp, horizontal = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                AutoDarkAppIcon(
+                                    label = app.label,
+                                    icon = resolveIcon(app.packageName),
+                                    accentColor = app.accentColor,
+                                    autoDarkEnabled = autoDarkIcons,
+                                    tileSize = 46.dp,
                                 )
-                                Text(
-                                    text = app.category,
-                                    style = OxygenTheme.typography.bodySmall,
-                                    color = OxygenTheme.colors.textTertiary,
-                                    maxLines = 1,
-                                )
+                                Spacer(modifier = Modifier.width(14.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = app.label,
+                                        style = OxygenTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
+                                        color = OxygenTheme.colors.textPrimary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = app.category,
+                                        style = OxygenTheme.typography.bodySmall,
+                                        color = OxygenTheme.colors.textTertiary,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
                     }
                 }
 
-                // Vertical A-Z scrub rail
+                // Vertical A-Z scrub rail with drag scrubbing
+                val rail = LauncherCatalog.alphabetRail
                 Column(
                     modifier = Modifier
                         .align(Alignment.CenterEnd)
                         .fillMaxHeight()
                         .padding(end = 6.dp, top = 8.dp, bottom = 8.dp)
-                        .width(22.dp)
+                        .width(24.dp)
                         .clip(CircleShape)
-                        .background(OxygenTheme.colors.secondaryContainer.copy(alpha = 0.65f)),
+                        .background(OxygenTheme.colors.secondaryContainer.copy(alpha = 0.72f))
+                        .onSizeChanged { railHeightPx = it.height.toFloat().coerceAtLeast(1f) }
+                        .pointerInput(filtered, railHeightPx) {
+                            detectVerticalDragGestures(
+                                onDragEnd = { activeLetter = null },
+                                onDragCancel = { activeLetter = null },
+                                onVerticalDrag = { change, _ ->
+                                    change.consume()
+                                    val frac = (change.position.y / railHeightPx).coerceIn(0f, 0.999f)
+                                    val idx = (frac * rail.size).toInt().coerceIn(0, rail.lastIndex)
+                                    jumpToLetter(rail[idx])
+                                },
+                            )
+                        },
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    LauncherCatalog.alphabetRail.forEach { letter ->
+                    rail.forEach { letter ->
                         val isActive = activeLetter == letter
                         Text(
                             text = letter.toString(),
                             fontSize = 9.sp,
                             fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium,
                             color = if (isActive) {
-                                OxygenTheme.colors.signatureRed
+                                oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark)
                             } else {
                                 OxygenTheme.colors.textTertiary
                             },
-                            modifier = Modifier.clickable {
-                                activeLetter = letter
-                                val idx = filtered.indexOfFirst { it.sortLetter >= letter }
-                                if (idx >= 0) {
-                                    scope.launch { listState.animateScrollToItem(idx) }
-                                }
-                            },
+                            modifier = Modifier.clickable { jumpToLetter(letter) },
                         )
                     }
                 }
@@ -1295,6 +1523,7 @@ private fun FluidAppDrawerOverlay(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun FluxThemeEditorDialog(
     config: FluxConfiguration,
@@ -1309,7 +1538,7 @@ private fun FluxThemeEditorDialog(
                 Icon(
                     imageVector = Icons.Rounded.Tune,
                     contentDescription = null,
-                    tint = OxygenTheme.colors.signatureRed,
+                    tint = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark),
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
@@ -1320,7 +1549,10 @@ private fun FluxThemeEditorDialog(
             }
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier.verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
                 Text(
                     text = "Depth Preset",
                     style = OxygenTheme.typography.labelMedium,
@@ -1329,6 +1561,7 @@ private fun FluxThemeEditorDialog(
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     items(FluxThemePreset.entries) { preset ->
                         val selected = preset == config.preset
+                        val interaction = remember { MutableInteractionSource() }
                         Surface(
                             shape = RoundedCornerShape(14.dp),
                             color = if (selected) {
@@ -1337,12 +1570,13 @@ private fun FluxThemeEditorDialog(
                                 OxygenTheme.colors.secondaryContainer
                             },
                             modifier = Modifier
+                                .oxygenPressScale(interaction, pressedScale = 0.95f)
                                 .border(
                                     width = if (selected) 1.5.dp else 0.dp,
                                     color = if (selected) preset.accentColor else Color.Transparent,
                                     shape = RoundedCornerShape(14.dp),
                                 )
-                                .clickable {
+                                .clickable(interactionSource = interaction, indication = null) {
                                     onUpdate(
                                         config.copy(
                                             preset = preset,
@@ -1354,7 +1588,7 @@ private fun FluxThemeEditorDialog(
                             Column(modifier = Modifier.padding(10.dp)) {
                                 Box(
                                     modifier = Modifier
-                                        .width(72.dp)
+                                        .width(78.dp)
                                         .height(22.dp)
                                         .clip(RoundedCornerShape(8.dp))
                                         .background(
@@ -1379,7 +1613,10 @@ private fun FluxThemeEditorDialog(
                     style = OxygenTheme.typography.labelMedium,
                     color = OxygenTheme.colors.textSecondary,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     FluxClockLayout.entries.forEach { layout ->
                         val selected = layout == config.clockLayout
                         Surface(
@@ -1397,7 +1634,7 @@ private fun FluxThemeEditorDialog(
                                 text = layout.displayName,
                                 style = OxygenTheme.typography.labelSmall,
                                 color = if (selected) Color.White else OxygenTheme.colors.textPrimary,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             )
                         }
                     }
@@ -1408,7 +1645,10 @@ private fun FluxThemeEditorDialog(
                     style = OxygenTheme.typography.labelMedium,
                     color = OxygenTheme.colors.textSecondary,
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
                     FluxClockFontStyle.entries.forEach { font ->
                         val selected = font == config.clockFontStyle
                         val label = if (font == FluxClockFontStyle.ONE_SANS) "One Sans" else "Flux Serif"
@@ -1427,7 +1667,7 @@ private fun FluxThemeEditorDialog(
                                 text = label,
                                 style = OxygenTheme.typography.labelSmall,
                                 color = if (selected) Color.White else OxygenTheme.colors.textPrimary,
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                             )
                         }
                     }
@@ -1436,7 +1676,10 @@ private fun FluxThemeEditorDialog(
         },
         confirmButton = {
             TextButton(onClick = onDismiss) {
-                Text("Apply", color = OxygenTheme.colors.signatureRed)
+                Text(
+                    "Done",
+                    color = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark),
+                )
             }
         },
     )
@@ -1449,11 +1692,15 @@ private fun GlassChipButton(
     accent: Color = OxygenTheme.colors.textPrimary,
     onClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     OxygenGlassSurface(
-        modifier = Modifier.clickable(onClick = onClick),
+        modifier = Modifier
+            .oxygenPressScale(interaction, pressedScale = 0.94f)
+            .clip(CircleShape)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         shape = CircleShape,
         blurRadius = 18.dp,
-        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 7.dp),
+        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(
@@ -1467,9 +1714,39 @@ private fun GlassChipButton(
                 text = label,
                 style = OxygenTheme.typography.labelSmall,
                 color = OxygenTheme.colors.textPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
+}
+
+private fun Modifier.consumeTaps(): Modifier = composed {
+    this.clickable(
+        interactionSource = remember { MutableInteractionSource() },
+        indication = null,
+        onClick = {},
+    )
+}
+
+private fun applySavedTilePrefs(
+    apps: List<LauncherAppItem>,
+    prefs: android.content.SharedPreferences,
+): List<LauncherAppItem> = apps.map { app ->
+    val savedSize = prefs.getString("size_${app.id}", null)
+        ?.let { name -> AppTileSize.entries.firstOrNull { it.name == name } }
+    val savedShortcutsRaw = prefs.getString("shortcuts_${app.id}", null)
+    val savedShortcuts = if (savedShortcutsRaw != null) {
+        savedShortcutsRaw.split(',')
+            .filter { it.isNotBlank() }
+            .mapNotNull { id -> InlineAppShortcut.entries.firstOrNull { it.id == id } }
+    } else {
+        null
+    }
+    app.copy(
+        tileSize = savedSize ?: app.tileSize,
+        pinnedShortcuts = savedShortcuts ?: app.pinnedShortcuts,
+    )
 }
 
 private fun packIntoRows(apps: List<LauncherAppItem>, maxCols: Int): List<List<LauncherAppItem>> {
@@ -1511,8 +1788,11 @@ private fun launchApp(context: Context, app: LauncherAppItem) {
     if (intent != null) {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         runCatching { context.startActivity(intent) }
+            .onFailure {
+                Toast.makeText(context, "Could not launch ${app.label}: ${it.message}", Toast.LENGTH_SHORT).show()
+            }
     } else {
-        Toast.makeText(context, "${app.label} (${app.packageName})", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "${app.label} is not installed in this environment", Toast.LENGTH_SHORT).show()
     }
 }
 
@@ -1523,13 +1803,20 @@ private fun launchShortcut(context: Context, shortcut: InlineAppShortcut) {
     }
     if (intent != null) {
         runCatching { context.startActivity(intent) }
+            .onFailure {
+                Toast.makeText(context, "Could not launch ${shortcut.label}: ${it.message}", Toast.LENGTH_SHORT).show()
+            }
     } else {
-        Toast.makeText(context, "Shortcut: ${shortcut.label}", Toast.LENGTH_SHORT).show()
+        Toast.makeText(context, "${shortcut.label} requires ${shortcut.targetPackage}", Toast.LENGTH_SHORT).show()
     }
 }
 
-private fun formatTimeNow(): String =
-    SimpleDateFormat("HH:mm", Locale.US).format(Date())
+private val timeFormat24 = ThreadLocal.withInitial { SimpleDateFormat("HH:mm", Locale.US) }
+private val timeFormat12 = ThreadLocal.withInitial { SimpleDateFormat("h:mm", Locale.US) }
+private val dateFormat = ThreadLocal.withInitial { SimpleDateFormat("EEE, MMM d", Locale.US) }
+
+private fun formatTimeNow(is24Hour: Boolean): String =
+    (if (is24Hour) timeFormat24.get() else timeFormat12.get())?.format(Date()).orEmpty()
 
 private fun formatDateNow(): String =
-    SimpleDateFormat("EEE, MMM d", Locale.US).format(Date())
+    dateFormat.get()?.format(Date()).orEmpty()

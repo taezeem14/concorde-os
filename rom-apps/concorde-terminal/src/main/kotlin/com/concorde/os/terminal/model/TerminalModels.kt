@@ -10,6 +10,7 @@ enum class TerminalLineKind {
 data class TerminalLine(
     val text: String,
     val kind: TerminalLineKind,
+    val isRoot: Boolean = false,
 )
 
 data class TerminalSession(

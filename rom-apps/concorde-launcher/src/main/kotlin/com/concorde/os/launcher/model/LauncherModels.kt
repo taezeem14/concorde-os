@@ -205,7 +205,13 @@ object LauncherCatalog {
     fun fuzzyMatchApps(apps: List<LauncherAppItem>, query: String): List<LauncherAppItem> {
         val normalized = query.trim().lowercase()
         if (normalized.isEmpty()) {
-            return apps.sortedWith(compareBy({ it.sortLetter }, { it.label.lowercase() }))
+            return apps.sortedWith(
+                compareBy(
+                    { it.sortLetter == '#' },
+                    { it.sortLetter },
+                    { it.label.lowercase() },
+                ),
+            )
         }
         return apps
             .mapNotNull { app ->

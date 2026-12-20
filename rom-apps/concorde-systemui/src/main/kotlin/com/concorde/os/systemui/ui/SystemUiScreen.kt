@@ -3,20 +3,28 @@ package com.concorde.os.systemui.ui
 import android.content.Context
 import android.content.Intent
 import android.widget.Toast
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -29,12 +37,13 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.AirplanemodeActive
-import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.ArrowForward
 import androidx.compose.material.icons.rounded.Bluetooth
 import androidx.compose.material.icons.rounded.BrightnessHigh
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Contrast
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DoNotDisturbOn
 import androidx.compose.material.icons.rounded.Edit
@@ -61,11 +70,13 @@ import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -80,26 +91,36 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.concorde.os.design.components.AnimatedRedOneCounter
 import com.concorde.os.design.components.FluidCloudPill
 import com.concorde.os.design.components.OxygenGroupedCard
 import com.concorde.os.design.glass.OxygenGlassSurface
+import com.concorde.os.design.motion.oxygenEntranceReveal
+import com.concorde.os.design.motion.oxygenPressScale
 import com.concorde.os.design.motion.oxygenRubberBandOverscroll
+import com.concorde.os.design.motion.oxygenShimmer
 import com.concorde.os.design.theme.OxygenShapes
 import com.concorde.os.design.theme.OxygenSpacing
 import com.concorde.os.design.theme.OxygenTheme
-import com.concorde.os.design.theme.RedOneText
+import com.concorde.os.design.theme.oxygenOnAccent
+import com.concorde.os.design.theme.oxygenSemanticText
 import com.concorde.os.protocol.FluidAlertCategory
 import com.concorde.os.protocol.FluidCloudStateMachine
 import com.concorde.os.systemui.ipc.ConcordeSocketClient
 import com.concorde.os.systemui.model.FloatingWindowTarget
 import com.concorde.os.systemui.model.QuickSettingTile
 import com.concorde.os.systemui.model.SystemUiCatalog
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ConcordeSystemUiScreen(
     socketClient: ConcordeSocketClient,
+    darkTheme: Boolean = true,
+    onDarkThemeChange: (Boolean) -> Unit = {},
 ) {
     val context = LocalContext.current
+    val isDark = OxygenTheme.colors.isDark
     val cloudMachine = remember {
         FluidCloudStateMachine().apply {
             upsert(SystemUiCatalog.sampleMediaAlert)
@@ -116,26 +137,48 @@ fun ConcordeSystemUiScreen(
     var mediaProgress by remember { mutableFloatStateOf(0.42f) }
     var tiles by remember { mutableStateOf(SystemUiCatalog.defaultQuickTiles) }
     var reorderMode by remember { mutableStateOf(false) }
-    val socketOnline = remember { socketClient.isSocketAvailable() }
+    var socketOnline by remember { mutableStateOf(false) }
+
+    LaunchedEffect(socketClient) {
+        socketOnline = withContext(Dispatchers.IO) { socketClient.isSocketAvailable() }
+    }
+
+    LaunchedEffect(darkTheme) {
+        tiles = tiles.map { tile ->
+            if (tile.id == "dark_mode") tile.copy(enabled = darkTheme) else tile
+        }
+    }
+
+    BackHandler(enabled = cloudSnapshot.isExpanded || reorderMode) {
+        when {
+            cloudSnapshot.isExpanded -> cloudMachine.toggleExpand()
+            reorderMode -> reorderMode = false
+        }
+    }
+
+    val canvasBrush = remember(isDark, OxygenTheme.colors.canvas) {
+        if (isDark) {
+            Brush.verticalGradient(
+                colors = listOf(Color(0xFF141824), Color(0xFF000000), Color(0xFF0A0A0D)),
+            )
+        } else {
+            Brush.verticalGradient(
+                colors = listOf(Color(0xFFE7ECF5), Color(0xFFF7F7F9), Color(0xFFFFFFFF)),
+            )
+        }
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    colors = listOf(
-                        Color(0xFF141824),
-                        OxygenTheme.colors.canvas,
-                        Color(0xFF0A0A0D),
-                    ),
-                ),
-            ),
+            .background(canvasBrush),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
                 .navigationBarsPadding()
+                .displayCutoutPadding()
                 .oxygenRubberBandOverscroll()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = OxygenSpacing.screenGutter),
@@ -145,7 +188,9 @@ fun ConcordeSystemUiScreen(
 
             // Top-center Fluid Cloud (Live Alerts) Capsule
             Box(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .oxygenEntranceReveal(index = 0, replayKey = "sysui_cloud"),
                 contentAlignment = Alignment.Center,
             ) {
                 val primary = cloudSnapshot.primaryAlert
@@ -153,7 +198,11 @@ fun ConcordeSystemUiScreen(
                     val accent = parseHexColor(primary.accentHex, OxygenTheme.colors.signatureRed)
                     FluidCloudPill(
                         title = primary.title,
-                        subtitle = primary.subtitle,
+                        subtitle = if (cloudSnapshot.secondaryAlerts.isNotEmpty() && !cloudSnapshot.isExpanded) {
+                            "${primary.subtitle} (+${cloudSnapshot.secondaryAlerts.size})"
+                        } else {
+                            primary.subtitle
+                        },
                         expanded = cloudSnapshot.isExpanded,
                         onToggleExpand = { cloudMachine.toggleExpand() },
                         accentColor = accent,
@@ -161,14 +210,45 @@ fun ConcordeSystemUiScreen(
                         progress = primary.progress,
                         actions = primary.actions,
                         onActionClick = { action ->
-                            if (action.equals("Stop", ignoreCase = true) ||
-                                action.equals("Cancel", ignoreCase = true) ||
-                                action.equals("Deny", ignoreCase = true) ||
-                                action.equals("Allow", ignoreCase = true)
-                            ) {
-                                cloudMachine.dismiss(primary.alertId)
-                            } else {
-                                Toast.makeText(context, "$action • ${primary.title}", Toast.LENGTH_SHORT).show()
+                            when {
+                                action.equals("Stop", ignoreCase = true) ||
+                                    action.equals("Cancel", ignoreCase = true) ||
+                                    action.equals("Deny", ignoreCase = true) ||
+                                    action.equals("Allow", ignoreCase = true) -> {
+                                    if (primary.alertId == SystemUiCatalog.sampleRecordAlert.alertId) {
+                                        tiles = tiles.map {
+                                            if (it.id == "screen_record") it.copy(enabled = false) else it
+                                        }
+                                    }
+                                    cloudMachine.dismiss(primary.alertId)
+                                }
+                                action.equals("Pause", ignoreCase = true) -> {
+                                    if (primary.category == FluidAlertCategory.MEDIA_PLAYBACK) {
+                                        isPlaying = false
+                                        cloudMachine.upsert(
+                                            primary.copy(actions = listOf("Play", "Next")),
+                                        )
+                                    } else {
+                                        Toast.makeText(context, "Paused • ${primary.title}", Toast.LENGTH_SHORT).show()
+                                    }
+                                }
+                                action.equals("Play", ignoreCase = true) -> {
+                                    isPlaying = true
+                                    cloudMachine.upsert(
+                                        primary.copy(actions = listOf("Pause", "Next")),
+                                    )
+                                }
+                                action.equals("Next", ignoreCase = true) -> {
+                                    mediaProgress = 0.08f
+                                    cloudMachine.upsert(primary.copy(progress = 0.08f))
+                                    Toast.makeText(context, "Skipped forward", Toast.LENGTH_SHORT).show()
+                                }
+                                action.equals("Reset", ignoreCase = true) -> {
+                                    cloudMachine.upsert(primary.copy(title = "05:00", progress = 1.0f))
+                                }
+                                else -> {
+                                    Toast.makeText(context, "$action • ${primary.title}", Toast.LENGTH_SHORT).show()
+                                }
                             }
                         },
                     )
@@ -183,10 +263,39 @@ fun ConcordeSystemUiScreen(
                 }
             }
 
-            // Live Alert Event Trigger Chips (for previewing Fluid Cloud preemption)
+            // Secondary queued alerts strip when expanded
+            AnimatedVisibility(
+                visible = cloudSnapshot.isExpanded && cloudSnapshot.secondaryAlerts.isNotEmpty(),
+                enter = fadeIn(),
+                exit = fadeOut(),
+            ) {
+                LazyRow(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    items(cloudSnapshot.secondaryAlerts, key = { it.alertId }) { alert ->
+                        Surface(
+                            shape = CircleShape,
+                            color = OxygenTheme.colors.elevatedCard,
+                            modifier = Modifier.clickable { cloudMachine.upsert(alert) },
+                        ) {
+                            Text(
+                                text = "${alert.title} • Tap to focus",
+                                style = OxygenTheme.typography.labelSmall,
+                                color = OxygenTheme.colors.textSecondary,
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Live Alert Event Trigger Chips
             LazyRow(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .oxygenEntranceReveal(index = 1, replayKey = "sysui_chips"),
             ) {
                 val chips = listOf(
                     "Root Grant" to SystemUiCatalog.sampleRootAlert,
@@ -196,16 +305,22 @@ fun ConcordeSystemUiScreen(
                     "Media" to SystemUiCatalog.sampleMediaAlert,
                 )
                 items(chips) { (label, event) ->
+                    val interaction = remember { MutableInteractionSource() }
                     Surface(
                         shape = CircleShape,
                         color = OxygenTheme.colors.secondaryContainer,
-                        modifier = Modifier.clickable { cloudMachine.upsert(event) },
+                        modifier = Modifier
+                            .oxygenPressScale(interaction, pressedScale = 0.94f)
+                            .clip(CircleShape)
+                            .clickable(interactionSource = interaction, indication = null) {
+                                cloudMachine.upsert(event)
+                            },
                     ) {
                         Text(
                             text = "+ $label",
                             style = OxygenTheme.typography.labelSmall,
                             color = OxygenTheme.colors.textPrimary,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                         )
                     }
                 }
@@ -213,7 +328,9 @@ fun ConcordeSystemUiScreen(
 
             // Split Control Center Frosted Panel
             OxygenGlassSurface(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .oxygenEntranceReveal(index = 2, replayKey = "sysui_panel"),
                 shape = OxygenShapes.controlCenterShape,
                 blurRadius = 30.dp,
                 contentPadding = PaddingValues(16.dp),
@@ -225,18 +342,24 @@ fun ConcordeSystemUiScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Control Center",
                                 style = OxygenTheme.typography.headlineSmall,
                                 color = OxygenTheme.colors.textPrimary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                             Text(
                                 text = if (socketOnline) "concorde_ctrl.sock • Live" else "Split Panel • Local Preview",
                                 style = OxygenTheme.typography.labelSmall,
                                 color = OxygenTheme.colors.textSecondary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        val reorderInteraction = remember { MutableInteractionSource() }
                         Surface(
                             shape = CircleShape,
                             color = if (reorderMode) {
@@ -244,10 +367,16 @@ fun ConcordeSystemUiScreen(
                             } else {
                                 OxygenTheme.colors.secondaryContainer
                             },
-                            modifier = Modifier.clickable { reorderMode = !reorderMode },
+                            modifier = Modifier
+                                .heightIn(min = 36.dp)
+                                .oxygenPressScale(reorderInteraction, pressedScale = 0.93f)
+                                .clip(CircleShape)
+                                .clickable(interactionSource = reorderInteraction, indication = null) {
+                                    reorderMode = !reorderMode
+                                },
                         ) {
                             Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Icon(
@@ -266,7 +395,7 @@ fun ConcordeSystemUiScreen(
                         }
                     }
 
-                    // Top 2x1 Pill Toggles: Host Bridge/Wi-Fi (#1A73E8) + Root Mode (#EB0028)
+                    // Top 2x1 Pill Toggles
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -298,150 +427,97 @@ fun ConcordeSystemUiScreen(
                         )
                     }
 
-                    // Vertical Brightness & Volume Sliders + Compact Media Player Card
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(176.dp),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        VerticalPillSlider(
-                            value = brightness,
-                            onValueChange = { brightness = it },
-                            icon = Icons.Rounded.BrightnessHigh,
-                            label = "Bright",
-                            activeColor = Color(0xFFF5F5F7),
-                            modifier = Modifier
-                                .width(66.dp)
-                                .fillMaxHeight(),
-                        )
-                        VerticalPillSlider(
-                            value = volume,
-                            onValueChange = { volume = it },
-                            icon = Icons.Rounded.VolumeUp,
-                            label = "Vol",
-                            activeColor = OxygenTheme.colors.oxygenBlue,
-                            modifier = Modifier
-                                .width(66.dp)
-                                .fillMaxHeight(),
-                        )
-
-                        // Compact Media Player Card
-                        Surface(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight(),
-                            shape = RoundedCornerShape(22.dp),
-                            color = OxygenTheme.colors.elevatedCard.copy(alpha = 0.85f),
-                        ) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(14.dp),
-                                verticalArrangement = Arrangement.SpaceBetween,
-                            ) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Box(
-                                        modifier = Modifier
-                                            .size(38.dp)
-                                            .clip(RoundedCornerShape(12.dp))
-                                            .background(
-                                                Brush.linearGradient(
-                                                    listOf(
-                                                        OxygenTheme.colors.signatureRed,
-                                                        Color(0xFF420A15),
-                                                    ),
-                                                ),
-                                            ),
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.MusicNote,
-                                            contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(20.dp),
-                                        )
-                                    }
-                                    Spacer(modifier = Modifier.width(10.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = "Mach One",
-                                            style = OxygenTheme.typography.titleSmall,
-                                            color = OxygenTheme.colors.textPrimary,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Text(
-                                            text = "Concorde Audio",
-                                            style = OxygenTheme.typography.labelSmall,
-                                            color = OxygenTheme.colors.textSecondary,
-                                            maxLines = 1,
-                                        )
-                                    }
-                                }
-
-                                Slider(
-                                    value = mediaProgress,
-                                    onValueChange = { mediaProgress = it },
-                                    colors = SliderDefaults.colors(
-                                        thumbColor = Color.White,
-                                        activeTrackColor = OxygenTheme.colors.signatureRed,
-                                        inactiveTrackColor = OxygenTheme.colors.secondaryContainer,
-                                    ),
-                                    modifier = Modifier.height(22.dp),
-                                )
-
+                    // Responsive Vertical Brightness/Volume Sliders + Media Player Card
+                    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                        val compact = maxWidth < 380.dp
+                        if (compact) {
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceEvenly,
-                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(148.dp),
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                                 ) {
-                                    IconButton(
-                                        onClick = { mediaProgress = (mediaProgress - 0.1f).coerceAtLeast(0f) },
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.SkipPrevious,
-                                            contentDescription = "Previous",
-                                            tint = OxygenTheme.colors.textPrimary,
-                                        )
-                                    }
-                                    Box(
+                                    VerticalPillSlider(
+                                        value = brightness,
+                                        onValueChange = { brightness = it },
+                                        icon = Icons.Rounded.BrightnessHigh,
+                                        label = "Bright",
+                                        activeColor = Color(0xFFF5F5F7),
                                         modifier = Modifier
-                                            .size(40.dp)
-                                            .clip(CircleShape)
-                                            .background(OxygenTheme.colors.signatureRed)
-                                            .clickable { isPlaying = !isPlaying },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Icon(
-                                            imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                                            contentDescription = if (isPlaying) "Pause" else "Play",
-                                            tint = Color.White,
-                                        )
-                                    }
-                                    IconButton(
-                                        onClick = { mediaProgress = (mediaProgress + 0.1f).coerceAtMost(1f) },
-                                        modifier = Modifier.size(34.dp),
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.SkipNext,
-                                            contentDescription = "Next",
-                                            tint = OxygenTheme.colors.textPrimary,
-                                        )
-                                    }
+                                            .weight(1f)
+                                            .fillMaxHeight(),
+                                    )
+                                    VerticalPillSlider(
+                                        value = volume,
+                                        onValueChange = { volume = it },
+                                        icon = Icons.Rounded.VolumeUp,
+                                        label = "Vol",
+                                        activeColor = OxygenTheme.colors.oxygenBlue,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxHeight(),
+                                    )
                                 }
+                                MediaPlayerCard(
+                                    isPlaying = isPlaying,
+                                    mediaProgress = mediaProgress,
+                                    onProgressChange = { mediaProgress = it },
+                                    onPrev = { mediaProgress = (mediaProgress - 0.1f).coerceAtLeast(0f) },
+                                    onTogglePlay = { isPlaying = !isPlaying },
+                                    onNext = { mediaProgress = (mediaProgress + 0.1f).coerceAtMost(1f) },
+                                    modifier = Modifier.fillMaxWidth(),
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(180.dp),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            ) {
+                                VerticalPillSlider(
+                                    value = brightness,
+                                    onValueChange = { brightness = it },
+                                    icon = Icons.Rounded.BrightnessHigh,
+                                    label = "Bright",
+                                    activeColor = Color(0xFFF5F5F7),
+                                    modifier = Modifier
+                                        .width(68.dp)
+                                        .fillMaxHeight(),
+                                )
+                                VerticalPillSlider(
+                                    value = volume,
+                                    onValueChange = { volume = it },
+                                    icon = Icons.Rounded.VolumeUp,
+                                    label = "Vol",
+                                    activeColor = OxygenTheme.colors.oxygenBlue,
+                                    modifier = Modifier
+                                        .width(68.dp)
+                                        .fillMaxHeight(),
+                                )
+                                MediaPlayerCard(
+                                    isPlaying = isPlaying,
+                                    mediaProgress = mediaProgress,
+                                    onProgressChange = { mediaProgress = it },
+                                    onPrev = { mediaProgress = (mediaProgress - 0.1f).coerceAtLeast(0f) },
+                                    onTogglePlay = { isPlaying = !isPlaying },
+                                    onNext = { mediaProgress = (mediaProgress + 0.1f).coerceAtMost(1f) },
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .fillMaxHeight(),
+                                )
                             }
                         }
                     }
 
-                    // Scrollable 4-Column Quick Tile Grid with Interactive Reordering
+                    // 4-Column Quick Tile Grid with Interactive Reordering
                     val rows = tiles.chunked(4)
                     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         rows.forEachIndexed { rowIdx, rowTiles ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 rowTiles.forEachIndexed { colIdx, tile ->
                                     val absoluteIdx = rowIdx * 4 + colIdx
@@ -452,14 +528,18 @@ fun ConcordeSystemUiScreen(
                                         canMoveRight = absoluteIdx < tiles.lastIndex,
                                         modifier = Modifier.weight(1f),
                                         onToggle = {
+                                            val newEnabled = !tile.enabled
                                             tiles = tiles.mapIndexed { i, item ->
-                                                if (i == absoluteIdx) item.copy(enabled = !item.enabled) else item
+                                                if (i == absoluteIdx) item.copy(enabled = newEnabled) else item
                                             }
-                                            if (tile.id == "screen_record") {
-                                                if (!tile.enabled) {
-                                                    cloudMachine.upsert(SystemUiCatalog.sampleRecordAlert)
-                                                } else {
-                                                    cloudMachine.dismiss(SystemUiCatalog.sampleRecordAlert.alertId)
+                                            when (tile.id) {
+                                                "dark_mode" -> onDarkThemeChange(newEnabled)
+                                                "screen_record" -> {
+                                                    if (newEnabled) {
+                                                        cloudMachine.upsert(SystemUiCatalog.sampleRecordAlert)
+                                                    } else {
+                                                        cloudMachine.dismiss(SystemUiCatalog.sampleRecordAlert.alertId)
+                                                    }
                                                 }
                                             }
                                         },
@@ -481,18 +561,25 @@ fun ConcordeSystemUiScreen(
             }
 
             // Flexible Floating Window / Open Canvas Helper
-            OxygenGroupedCard(sectionTitle = "Open Canvas • Split & Floating Windows") {
+            OxygenGroupedCard(
+                sectionTitle = "Open Canvas • Split & Floating Windows",
+                modifier = Modifier.oxygenEntranceReveal(index = 3, replayKey = "sysui_open_canvas"),
+            ) {
                 Column(
                     modifier = Modifier.padding(vertical = 8.dp),
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     SystemUiCatalog.floatingTargets.forEach { target ->
+                        val interaction = remember { MutableInteractionSource() }
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .oxygenPressScale(interaction, pressedScale = 0.97f)
                                 .clip(RoundedCornerShape(14.dp))
                                 .background(OxygenTheme.colors.secondaryContainer)
-                                .clickable { launchAdjacent(context, target) }
+                                .clickable(interactionSource = interaction, indication = null) {
+                                    launchAdjacent(context, target)
+                                }
                                 .padding(horizontal = 14.dp, vertical = 12.dp),
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.SpaceBetween,
@@ -502,6 +589,8 @@ fun ConcordeSystemUiScreen(
                                     text = target.label,
                                     style = OxygenTheme.typography.titleSmall,
                                     color = OxygenTheme.colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 Text(
                                     text = target.description,
@@ -511,10 +600,11 @@ fun ConcordeSystemUiScreen(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
+                            Spacer(modifier = Modifier.width(8.dp))
                             Icon(
                                 imageVector = Icons.Rounded.OpenInNew,
                                 contentDescription = "Launch adjacent",
-                                tint = OxygenTheme.colors.oxygenBlue,
+                                tint = oxygenSemanticText(OxygenTheme.colors.oxygenBlue, isDark),
                                 modifier = Modifier.size(18.dp),
                             )
                         }
@@ -523,6 +613,121 @@ fun ConcordeSystemUiScreen(
             }
 
             Spacer(modifier = Modifier.height(16.dp))
+        }
+    }
+}
+
+@Composable
+private fun MediaPlayerCard(
+    isPlaying: Boolean,
+    mediaProgress: Float,
+    onProgressChange: (Float) -> Unit,
+    onPrev: () -> Unit,
+    onTogglePlay: () -> Unit,
+    onNext: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(22.dp),
+        color = OxygenTheme.colors.elevatedCard.copy(alpha = 0.92f),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .oxygenShimmer(
+                    enabled = isPlaying,
+                    highlightColor = OxygenTheme.colors.signatureRed.copy(alpha = 0.08f),
+                    durationMs = 2400,
+                )
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    modifier = Modifier
+                        .size(40.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(
+                            Brush.linearGradient(
+                                listOf(OxygenTheme.colors.signatureRed, Color(0xFF420A15)),
+                            ),
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.MusicNote,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.width(10.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Mach One",
+                        style = OxygenTheme.typography.titleSmall,
+                        color = OxygenTheme.colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (isPlaying) "Playing • Concorde Audio" else "Paused • Concorde Audio",
+                        style = OxygenTheme.typography.labelSmall,
+                        color = OxygenTheme.colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Slider(
+                value = mediaProgress,
+                onValueChange = onProgressChange,
+                colors = SliderDefaults.colors(
+                    thumbColor = OxygenTheme.colors.signatureRed,
+                    activeTrackColor = OxygenTheme.colors.signatureRed,
+                    inactiveTrackColor = OxygenTheme.colors.secondaryContainer,
+                ),
+                modifier = Modifier.heightIn(min = 32.dp),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                IconButton(onClick = onPrev, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.SkipPrevious,
+                        contentDescription = "Previous",
+                        tint = OxygenTheme.colors.textPrimary,
+                    )
+                }
+                val playInteraction = remember { MutableInteractionSource() }
+                Box(
+                    modifier = Modifier
+                        .size(44.dp)
+                        .oxygenPressScale(playInteraction, pressedScale = 0.90f)
+                        .clip(CircleShape)
+                        .background(OxygenTheme.colors.signatureRed)
+                        .clickable(interactionSource = playInteraction, indication = null, onClick = onTogglePlay),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = if (isPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (isPlaying) "Pause" else "Play",
+                        tint = Color.White,
+                    )
+                }
+                IconButton(onClick = onNext, modifier = Modifier.size(40.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.SkipNext,
+                        contentDescription = "Next",
+                        tint = OxygenTheme.colors.textPrimary,
+                    )
+                }
+            }
         }
     }
 }
@@ -537,31 +742,34 @@ private fun HeroPillToggle(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val activeInk = oxygenOnAccent(activeColor)
     Surface(
         modifier = modifier
-            .height(68.dp)
+            .heightIn(min = 68.dp)
+            .oxygenPressScale(interaction, pressedScale = 0.95f)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         shape = CircleShape,
         color = if (active) activeColor else OxygenTheme.colors.secondaryContainer,
     ) {
         Row(
             modifier = Modifier
-                .fillMaxSize()
-                .padding(horizontal = 16.dp),
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
                     .size(36.dp)
                     .clip(CircleShape)
-                    .background(if (active) Color.White.copy(alpha = 0.22f) else OxygenTheme.colors.elevatedCard),
+                    .background(if (active) activeInk.copy(alpha = 0.22f) else OxygenTheme.colors.elevatedCard),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     imageVector = icon,
                     contentDescription = label,
-                    tint = if (active) Color.White else OxygenTheme.colors.textSecondary,
+                    tint = if (active) activeInk else OxygenTheme.colors.textSecondary,
                     modifier = Modifier.size(20.dp),
                 )
             }
@@ -570,14 +778,14 @@ private fun HeroPillToggle(
                 Text(
                     text = label,
                     style = OxygenTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                    color = if (active) Color.White else OxygenTheme.colors.textPrimary,
+                    color = if (active) activeInk else OxygenTheme.colors.textPrimary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = subtitle,
                     style = OxygenTheme.typography.labelSmall,
-                    color = if (active) Color.White.copy(alpha = 0.85f) else OxygenTheme.colors.textTertiary,
+                    color = if (active) activeInk.copy(alpha = 0.85f) else OxygenTheme.colors.textTertiary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -597,18 +805,23 @@ private fun VerticalPillSlider(
 ) {
     var heightPx by remember { mutableFloatStateOf(1f) }
     val clamped = value.coerceIn(0f, 1f)
+    val latestValue by rememberUpdatedState(clamped)
+    val latestOnChange by rememberUpdatedState(onValueChange)
+    val fillInk = oxygenOnAccent(activeColor)
+    val topInk = if (clamped > 0.82f) fillInk else OxygenTheme.colors.textPrimary
+    val bottomInk = if (clamped > 0.22f) fillInk else OxygenTheme.colors.textPrimary
 
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(28.dp))
-            .background(OxygenTheme.colors.secondaryContainer.copy(alpha = 0.85f))
+            .background(OxygenTheme.colors.secondaryContainer.copy(alpha = 0.88f))
             .border(1.dp, OxygenTheme.colors.glassSpecularBorder, RoundedCornerShape(28.dp))
             .onSizeChanged { heightPx = it.height.toFloat().coerceAtLeast(1f) }
             .pointerInput(Unit) {
                 detectVerticalDragGestures { change, dragAmount ->
                     change.consume()
                     val delta = -dragAmount / heightPx
-                    onValueChange((clamped + delta).coerceIn(0f, 1f))
+                    latestOnChange((latestValue + delta).coerceIn(0f, 1f))
                 }
             },
         contentAlignment = Alignment.BottomCenter,
@@ -617,7 +830,7 @@ private fun VerticalPillSlider(
             modifier = Modifier
                 .fillMaxWidth()
                 .fillMaxHeight(clamped)
-                .background(activeColor.copy(alpha = 0.88f)),
+                .background(activeColor.copy(alpha = 0.90f)),
         )
         Column(
             modifier = Modifier
@@ -626,24 +839,25 @@ private fun VerticalPillSlider(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceBetween,
         ) {
-            RedOneText(
+            AnimatedRedOneCounter(
                 text = "${(clamped * 100).toInt()}%",
-                style = OxygenTheme.typography.labelSmall,
-                baseColor = if (clamped > 0.82f) Color.Black else OxygenTheme.colors.textPrimary,
-                redColor = OxygenTheme.colors.signatureRed,
+                style = OxygenTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                baseColor = topInk,
+                redColor = topInk,
             )
             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                 Icon(
                     imageVector = icon,
                     contentDescription = label,
-                    tint = if (clamped > 0.2f && activeColor == Color(0xFFF5F5F7)) Color.Black else Color.White,
+                    tint = bottomInk,
                     modifier = Modifier.size(20.dp),
                 )
                 Spacer(modifier = Modifier.height(2.dp))
                 Text(
                     text = label,
                     style = OxygenTheme.typography.labelSmall,
-                    color = if (clamped > 0.2f && activeColor == Color(0xFFF5F5F7)) Color.Black else Color.White,
+                    color = bottomInk,
+                    maxLines = 1,
                 )
             }
         }
@@ -661,6 +875,7 @@ private fun QuickTileCell(
     onMoveLeft: () -> Unit,
     onMoveRight: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Column(
         modifier = modifier,
         horizontalAlignment = Alignment.CenterHorizontally,
@@ -668,6 +883,7 @@ private fun QuickTileCell(
         Box(
             modifier = Modifier
                 .size(54.dp)
+                .oxygenPressScale(interaction, pressedScale = 0.90f, enabled = !reorderMode)
                 .clip(CircleShape)
                 .background(
                     if (tile.enabled) tile.activeAccent else OxygenTheme.colors.secondaryContainer,
@@ -677,13 +893,18 @@ private fun QuickTileCell(
                     color = if (reorderMode) OxygenTheme.colors.signatureRed else Color.Transparent,
                     shape = CircleShape,
                 )
-                .clickable(enabled = !reorderMode, onClick = onToggle),
+                .clickable(
+                    interactionSource = interaction,
+                    indication = null,
+                    enabled = !reorderMode,
+                    onClick = onToggle,
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = iconForTile(tile.id),
                 contentDescription = tile.label,
-                tint = if (tile.enabled) Color.White else OxygenTheme.colors.textSecondary,
+                tint = if (tile.enabled) oxygenOnAccent(tile.activeAccent) else OxygenTheme.colors.textSecondary,
                 modifier = Modifier.size(22.dp),
             )
         }
@@ -693,30 +914,33 @@ private fun QuickTileCell(
             style = OxygenTheme.typography.labelSmall,
             color = OxygenTheme.colors.textSecondary,
             textAlign = TextAlign.Center,
-            maxLines = 1,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
         if (reorderMode) {
-            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
                 if (canMoveLeft) {
-                    Icon(
-                        imageVector = Icons.Rounded.ArrowBack,
-                        contentDescription = "Move left",
-                        tint = OxygenTheme.colors.textPrimary,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clickable(onClick = onMoveLeft),
-                    )
+                    IconButton(onClick = onMoveLeft, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = "Move ${tile.label} left",
+                            tint = OxygenTheme.colors.textPrimary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
                 if (canMoveRight) {
-                    Icon(
-                        imageVector = Icons.Rounded.ArrowForward,
-                        contentDescription = "Move right",
-                        tint = OxygenTheme.colors.textPrimary,
-                        modifier = Modifier
-                            .size(16.dp)
-                            .clickable(onClick = onMoveRight),
-                    )
+                    IconButton(onClick = onMoveRight, modifier = Modifier.size(32.dp)) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowForward,
+                            contentDescription = "Move ${tile.label} right",
+                            tint = OxygenTheme.colors.textPrimary,
+                            modifier = Modifier.size(16.dp),
+                        )
+                    }
                 }
             }
         }
@@ -733,7 +957,7 @@ private fun iconForTile(id: String): ImageVector = when (id) {
     "clipboard_sync" -> Icons.Rounded.ContentPaste
     "hotspot" -> Icons.Rounded.WifiTethering
     "airplane" -> Icons.Rounded.AirplanemodeActive
-    "auto_dark_icons" -> Icons.Rounded.DarkMode
+    "auto_dark_icons" -> Icons.Rounded.Contrast
     "stealth_root" -> Icons.Rounded.Security
     "trinity_perf" -> Icons.Rounded.Speed
     else -> Icons.Rounded.Wifi
@@ -757,11 +981,10 @@ private fun launchAdjacent(context: Context, target: FloatingWindowTarget) {
     }
     if (intent != null) {
         runCatching { context.startActivity(intent) }
+            .onFailure {
+                Toast.makeText(context, "Could not open ${target.label}: ${it.message}", Toast.LENGTH_SHORT).show()
+            }
     } else {
-        Toast.makeText(
-            context,
-            "Open Canvas intent queued: ${target.label} (FLAG_ACTIVITY_LAUNCH_ADJACENT)",
-            Toast.LENGTH_SHORT,
-        ).show()
+        Toast.makeText(context, "${target.label} is not installed in this environment", Toast.LENGTH_SHORT).show()
     }
 }

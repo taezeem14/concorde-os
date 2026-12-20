@@ -13,8 +13,8 @@ android {
         applicationId = "com.concorde.os.systemui"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1600
-        versionName = "16.0.0"
+        versionCode = 1610
+        versionName = "16.1.0"
     }
 
     buildFeatures {

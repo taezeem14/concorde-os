@@ -24,4 +24,13 @@ class LauncherModelsTest {
         val subseq = LauncherCatalog.fuzzyMatchApps(apps, "tml")
         assertTrue(subseq.any { it.label == "Terminal" })
     }
+
+    @Test
+    fun symbolSortBucketAppearsAfterLetters() {
+        val symbolApp = LauncherCatalog.defaultSuiteApps.first().copy(id = "sym", label = "7-Zip")
+        val alphaApp = LauncherCatalog.defaultSuiteApps.first().copy(id = "alp", label = "Alpha")
+        val sorted = LauncherCatalog.fuzzyMatchApps(listOf(symbolApp, alphaApp), "")
+        assertEquals("Alpha", sorted.first().label)
+        assertEquals("7-Zip", sorted.last().label)
+    }
 }
