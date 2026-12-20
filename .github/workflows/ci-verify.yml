@@ -1,0 +1,123 @@
+name: CI Verify
+
+on:
+  push:
+    branches:
+      - main
+      - '**'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-and-shell-lint:
+    name: Python, Shell & ROM Builder Dry-Run
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install shellcheck, zstd and Python dev tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq shellcheck zstd
+          python3 -m pip install --upgrade pip ruff pytest zstandard pillow
+
+      - name: Lint shell scripts with shellcheck
+        run: shellcheck rom-builder/scripts/*.sh
+
+      - name: Lint rom-builder with ruff
+        run: ruff check rom-builder
+
+      - name: Run rom-builder pytest suite
+        run: pytest rom-builder -v
+
+      - name: Run build_gsi.py dry-run & verify SHA-256 checksums
+        run: |
+          DRY_OUT="/tmp/concorde-dry-run"
+          rm -rf "$DRY_OUT"
+          python3 rom-builder/build_gsi.py \
+            --version "16.0.0-mach1" \
+            --output-dir "$DRY_OUT" \
+            --repo "${{ github.repository }}" \
+            --dry-run
+          test -f "$DRY_OUT/rom-manifest.json"
+          test -f "$DRY_OUT/SHA256SUMS.txt"
+          (cd "$DRY_OUT" && sha256sum -c SHA256SUMS.txt)
+          cat "$DRY_OUT/rom-manifest.json"
+
+  cpp-and-kotlin-verify:
+    name: C++20 NDK, Kotlin & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK, NDK & CMake
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 35, Build Tools, CMake 3.22.1 & NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;26.1.10909125"
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+
+      - name: Verify C++20 portable shim syntax
+        run: |
+          if command -v g++ >/dev/null 2>&1; then
+            g++ -std=c++20 -Wall -Wextra -fsyntax-only \
+              -I native-engine/src/main/cpp/include \
+              native-engine/src/main/cpp/shims/concorde_bootstrap_main.cpp
+            g++ -std=c++20 -Wall -Wextra -fsyntax-only \
+              -I native-engine/src/main/cpp/include \
+              native-engine/src/main/cpp/shims/concorde_sud_main.cpp
+          fi
+
+      - name: Run unit tests across all modules
+        run: |
+          chmod +x gradlew
+          ./gradlew \
+            :shared-protocol:test \
+            :shared-design:testDebugUnitTest \
+            :native-engine:testDebugUnitTest \
+            :host-app:testDebugUnitTest \
+            --stacktrace
+
+      - name: Compile NDK + Host App + all 5 ROM Suite APKs (Debug)
+        run: |
+          ./gradlew \
+            :host-app:assembleDebug \
+            :rom-apps:concorde-launcher:assembleDebug \
+            :rom-apps:concorde-systemui:assembleDebug \
+            :rom-apps:concorde-settings:assembleDebug \
+            :rom-apps:concorde-superuser:assembleDebug \
+            :rom-apps:concorde-terminal:assembleDebug \
+            --stacktrace

@@ -1,0 +1,126 @@
+name: Build Host App APKs
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-host-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-host:
+    name: Build NDK + ConcordeOS Host APK (Debug & Release)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK, NDK & CMake
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 35, Build Tools, CMake 3.22.1 & NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;26.1.10909125"
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+
+      - name: Build Debug & Release APKs
+        run: |
+          chmod +x gradlew
+          ./gradlew :host-app:assembleDebug :host-app:assembleRelease --stacktrace
+
+      - name: Stage, sign release APK (if unsigned) & generate SHA256SUMS
+        env:
+          KEYSTORE_BASE64: ${{ secrets.CONCORDE_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.CONCORDE_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.CONCORDE_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.CONCORDE_KEY_PASSWORD }}
+        run: |
+          OUT_DIR="dist/host"
+          mkdir -p "$OUT_DIR"
+
+          DEBUG_APK=$(find host-app/build/outputs/apk/debug -name "*.apk" | head -n 1)
+          RELEASE_APK=$(find host-app/build/outputs/apk/release -name "*.apk" | head -n 1)
+          test -f "$DEBUG_APK"
+          test -f "$RELEASE_APK"
+
+          cp "$DEBUG_APK" "$OUT_DIR/ConcordeOS-Host-Debug.apk"
+
+          APKSIGNER=$(find "$ANDROID_HOME/build-tools" -name "apksigner" | sort -r | head -n 1)
+          ZIPALIGN=$(find "$ANDROID_HOME/build-tools" -name "zipalign" | sort -r | head -n 1)
+
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$KEYSTORE_PASSWORD" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > /tmp/concorde-release.jks
+            "$ZIPALIGN" -f -p 4 "$RELEASE_APK" /tmp/host-aligned.apk
+            "$APKSIGNER" sign \
+              --ks /tmp/concorde-release.jks \
+              --ks-pass "env:KEYSTORE_PASSWORD" \
+              --ks-key-alias "${KEY_ALIAS:-concorde}" \
+              --key-pass "pass:${KEY_PASSWORD:-$KEYSTORE_PASSWORD}" \
+              --out "$OUT_DIR/ConcordeOS-Host-Release.apk" \
+              /tmp/host-aligned.apk
+            rm -f /tmp/concorde-release.jks /tmp/host-aligned.apk
+          else
+            # Generate an ephemeral CI signing key so the release APK is immediately installable
+            keytool -genkeypair -noprompt \
+              -keystore /tmp/concorde-ci.jks \
+              -storepass "concorde-ci" \
+              -keypass "concorde-ci" \
+              -alias "concorde-ci" \
+              -keyalg RSA -keysize 2048 -validity 3650 \
+              -dname "CN=ConcordeOS CI,O=ConcordeOS,C=US"
+            "$ZIPALIGN" -f -p 4 "$RELEASE_APK" /tmp/host-aligned.apk
+            "$APKSIGNER" sign \
+              --ks /tmp/concorde-ci.jks \
+              --ks-pass "pass:concorde-ci" \
+              --key-pass "pass:concorde-ci" \
+              --out "$OUT_DIR/ConcordeOS-Host-Release.apk" \
+              /tmp/host-aligned.apk
+            rm -f /tmp/concorde-ci.jks /tmp/host-aligned.apk
+          fi
+
+          (cd "$OUT_DIR" && sha256sum ConcordeOS-Host-Debug.apk ConcordeOS-Host-Release.apk > SHA256SUMS-host.txt)
+          cat "$OUT_DIR/SHA256SUMS-host.txt"
+
+      - name: Upload Host APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: concorde-host-apks
+          path: |
+            dist/host/ConcordeOS-Host-Debug.apk
+            dist/host/ConcordeOS-Host-Release.apk
+            dist/host/SHA256SUMS-host.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release on v* tags
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/host/ConcordeOS-Host-Debug.apk
+            dist/host/ConcordeOS-Host-Release.apk
+            dist/host/SHA256SUMS-host.txt

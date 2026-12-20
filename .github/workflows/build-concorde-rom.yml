@@ -1,0 +1,163 @@
+name: Build ConcordeOS ROM (ARM64 AOSP GSI)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_version:
+        description: 'ConcordeOS semantic ROM version (e.g. 16.0.0-mach1)'
+        required: true
+        type: string
+        default: '16.0.0-mach1'
+      gsi_source_url:
+        description: 'Optional upstream ARM64 AOSP GSI URL (blank uses default TrebleDroid vanilla)'
+        required: false
+        type: string
+        default: ''
+      dry_run:
+        description: 'Run fast synthetic dry-run instead of fetching full multi-GB ARM64 GSI'
+        required: true
+        type: boolean
+        default: true
+  push:
+    tags:
+      - 'rom-v*'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-concorde-rom-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-rom:
+    name: Build 5 OxygenOS 16 Suite APKs & Repack ARM64 GSI
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine version and build mode
+        id: meta
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/rom-v* ]]; then
+            VER="${GITHUB_REF#refs/tags/rom-v}"
+            DRY="false"
+          else
+            VER="${{ inputs.rom_version }}"
+            DRY="${{ inputs.dry_run }}"
+          fi
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up JDK 17 (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK, NDK & CMake
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android API 35, Build Tools, CMake 3.22.1 & NDK
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          sdkmanager --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "cmake;3.22.1" \
+            "ndk;26.1.10909125"
+
+      - name: Set up Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          validate-wrappers: false
+
+      - name: Compile all 5 ConcordeOS System Suite APKs & native W^X concorde-sud
+        run: |
+          chmod +x gradlew
+          ./gradlew \
+            :rom-apps:concorde-launcher:assembleDebug \
+            :rom-apps:concorde-systemui:assembleDebug \
+            :rom-apps:concorde-settings:assembleDebug \
+            :rom-apps:concorde-superuser:assembleDebug \
+            :rom-apps:concorde-terminal:assembleDebug \
+            :native-engine:assembleDebug \
+            --stacktrace
+
+      - name: Stage compiled APKs into rom-builder/apks/
+        run: |
+          mkdir -p rom-builder/apks
+          cp "$(find rom-apps/concorde-launcher/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeLauncher.apk
+          cp "$(find rom-apps/concorde-systemui/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeSystemUI.apk
+          cp "$(find rom-apps/concorde-settings/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeSettings.apk
+          cp "$(find rom-apps/concorde-superuser/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeSuperuser.apk
+          cp "$(find rom-apps/concorde-terminal/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeTerminal.apk
+          ls -lh rom-builder/apks/
+
+      - name: Set up Python 3.12 and Linux GSI patching tools
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install GSI image tools & Python deps
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq android-sdk-libsparse-utils e2fsprogs zstd p7zip-full curl jq
+          python3 -m pip install --upgrade pip pillow zstandard
+
+      - name: Build ConcordeOS ARM64 GSI archive, SHA256SUMS & OTA manifest
+        env:
+          ROM_VERSION: ${{ steps.meta.outputs.version }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+          GSI_URL: ${{ inputs.gsi_source_url }}
+        run: |
+          SUD_BIN=$(find native-engine/build -path '*/arm64-v8a/libconcorde_sud.so' | head -n 1 || true)
+          ARGS=(
+            --version "$ROM_VERSION"
+            --apks-dir rom-builder/apks
+            --output-dir dist/rom
+            --repo "${{ github.repository }}"
+          )
+          if [ -n "$SUD_BIN" ] && [ -f "$SUD_BIN" ]; then
+            echo "Embedding compiled ARM64 W^X daemon: $SUD_BIN"
+            ARGS+=(--sud-binary "$SUD_BIN")
+          fi
+          if [ -n "$GSI_URL" ]; then
+            ARGS+=(--gsi-url "$GSI_URL")
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          else
+            ARGS+=(--full-build)
+          fi
+
+          python3 rom-builder/build_gsi.py "${ARGS[@]}"
+          (cd dist/rom && sha256sum -c SHA256SUMS.txt)
+          ls -lh dist/rom/
+          cat dist/rom/rom-manifest.json
+
+      - name: Upload ROM & Suite APK artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: concorde-os-rom-${{ steps.meta.outputs.version }}
+          path: |
+            dist/rom/*.tar.zst
+            dist/rom/SHA256SUMS.txt
+            dist/rom/rom-manifest.json
+            rom-builder/apks/*.apk
+          retention-days: 30
+
+      - name: Publish GitHub Release for live ARM64 GSI builds
+        if: startsWith(github.ref, 'refs/tags/rom-v') || (github.event_name == 'workflow_dispatch' && inputs.dry_run == false)
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: rom-v${{ steps.meta.outputs.version }}
+          name: ConcordeOS ROM v${{ steps.meta.outputs.version }} (OxygenOS 16 Edition)
+          generate_release_notes: true
+          files: |
+            dist/rom/*.tar.zst
+            dist/rom/SHA256SUMS.txt
+            dist/rom/rom-manifest.json
+            rom-builder/apks/*.apk
