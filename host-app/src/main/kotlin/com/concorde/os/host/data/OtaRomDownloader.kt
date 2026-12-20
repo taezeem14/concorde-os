@@ -72,8 +72,9 @@ class OtaRomDownloader(
 
         var existingOffset = if (partFile.exists()) partFile.length() else 0L
         var retriedAfter416 = false
+        var downloadComplete = false
 
-        while (true) {
+        while (!downloadComplete) {
             val reqBuilder = Request.Builder()
                 .url(release.downloadUrl)
                 .header("User-Agent", "ConcordeOS-Host/16.0.0-mach1")
@@ -85,7 +86,8 @@ class OtaRomDownloader(
                 if (response.code == 416) {
                     if (release.sizeBytes > 0L && existingOffset == release.sizeBytes) {
                         // Already completely downloaded.
-                        break
+                        downloadComplete = true
+                        return@use
                     }
                     if (!retriedAfter416) {
                         retriedAfter416 = true
@@ -132,7 +134,7 @@ class OtaRomDownloader(
                     }
                     fos.fd.sync()
                 }
-                break
+                downloadComplete = true
             }
         }
 
