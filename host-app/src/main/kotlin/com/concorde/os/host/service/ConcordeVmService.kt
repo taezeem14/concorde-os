@@ -24,6 +24,9 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Foreground runtime service keeping active ConcordeOS guest container processes alive under
@@ -40,8 +43,8 @@ class ConcordeVmService : Service() {
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent == null) {
-            stopForeground(STOP_FOREGROUND_REMOVE)
-            stopSelf()
+            promoteToForeground(buildNotification("", "ConcordeOS", "IDLE"))
+            finishForeground(startId)
             return START_NOT_STICKY
         }
 
@@ -49,13 +52,17 @@ class ConcordeVmService : Service() {
         val vmId = intent.getStringExtra(EXTRA_VM_ID).orEmpty()
         val vmName = intent.getStringExtra(EXTRA_VM_NAME).orEmpty().ifBlank { "ConcordeOS VM" }
         val trinityMode = intent.getStringExtra(EXTRA_TRINITY_MODE).orEmpty().ifBlank { "PERFORMANCE" }
+        val startGen = intent.getLongExtra(EXTRA_START_GEN, 0L)
+
+        // Android 8-16 strictly requires startForeground() for every startForegroundService() call,
+        // even when stopping immediately because a child exited before onStartCommand() ran.
+        promoteToForeground(buildNotification(vmId, vmName, trinityMode))
 
         when (action) {
             ACTION_STOP -> {
                 val app = application as? ConcordeHostApp
                 if (app == null) {
-                    stopForeground(STOP_FOREGROUND_REMOVE)
-                    stopSelf()
+                    finishForeground(startId)
                     return START_NOT_STICKY
                 }
                 serviceScope.launch {
@@ -70,10 +77,11 @@ class ConcordeVmService : Service() {
                         Log.e(TAG, "Failed to stop VM $vmId from foreground service", t)
                         true
                     }
-                    if (shouldStopService) {
+                    if (shouldStopService && inFlightStartCount.get() <= 0) {
                         withContext(Dispatchers.Main) {
-                            stopForeground(STOP_FOREGROUND_REMOVE)
-                            stopSelf()
+                            if (inFlightStartCount.get() <= 0) {
+                                finishForeground(startId)
+                            }
                         }
                     }
                 }
@@ -81,7 +89,6 @@ class ConcordeVmService : Service() {
             }
 
             ACTION_QUICK_SNAPSHOT -> {
-                promoteToForeground(buildNotification(vmId, vmName, trinityMode))
                 if (vmId.isNotBlank()) {
                     serviceScope.launch {
                         val stamp = SimpleDateFormat("HHmmss", Locale.US).format(Date())
@@ -107,7 +114,12 @@ class ConcordeVmService : Service() {
             }
 
             else -> {
-                promoteToForeground(buildNotification(vmId, vmName, trinityMode))
+                if (startGen > 0L) {
+                    inFlightStartCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+                    if (startGen <= stoppedThroughGeneration.get() && inFlightStartCount.get() <= 0) {
+                        finishForeground(startId)
+                    }
+                }
                 return START_NOT_STICKY
             }
         }
@@ -116,8 +128,15 @@ class ConcordeVmService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onDestroy() {
+        isForegroundActive.set(false)
         serviceScope.cancel()
         super.onDestroy()
+    }
+
+    private fun finishForeground(startId: Int) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        isForegroundActive.set(false)
+        stopSelf(startId)
     }
 
     private fun promoteToForeground(notification: Notification) {
@@ -130,6 +149,7 @@ class ConcordeVmService : Service() {
         } else {
             startForeground(NOTIFICATION_ID, notification)
         }
+        isForegroundActive.set(true)
     }
 
     private fun ensureNotificationChannel() {
@@ -238,23 +258,42 @@ class ConcordeVmService : Service() {
         const val EXTRA_VM_ID: String = "extra_vm_id"
         const val EXTRA_VM_NAME: String = "extra_vm_name"
         const val EXTRA_TRINITY_MODE: String = "extra_trinity_mode"
+        private const val EXTRA_START_GEN: String = "extra_start_gen"
 
         private const val REQUEST_CODE_OPEN = 100
         private const val REQUEST_CODE_STOP = 101
         private const val REQUEST_CODE_SNAPSHOT = 102
 
+        private val startGeneration = AtomicLong(0L)
+        private val stoppedThroughGeneration = AtomicLong(0L)
+        private val inFlightStartCount = AtomicInteger(0)
+        private val isForegroundActive = AtomicBoolean(false)
+
         fun start(context: Context, vmId: String, vmName: String, trinityMode: String) {
+            val gen = startGeneration.incrementAndGet()
+            inFlightStartCount.incrementAndGet()
             val intent = Intent(context, ConcordeVmService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_VM_ID, vmId)
                 putExtra(EXTRA_VM_NAME, vmName)
                 putExtra(EXTRA_TRINITY_MODE, trinityMode)
+                putExtra(EXTRA_START_GEN, gen)
             }
-            context.startForegroundService(intent)
+            try {
+                context.startForegroundService(intent)
+            } catch (t: Throwable) {
+                inFlightStartCount.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+                throw t
+            }
         }
 
         fun stop(context: Context) {
-            context.stopService(Intent(context, ConcordeVmService::class.java))
+            stoppedThroughGeneration.set(startGeneration.get())
+            // Never call stopService() while a startForegroundService() launch is still queued;
+            // onStartCommand() will promote synchronously and then stop itself cleanly.
+            if (inFlightStartCount.get() <= 0 && isForegroundActive.get()) {
+                context.stopService(Intent(context, ConcordeVmService::class.java))
+            }
         }
     }
 }

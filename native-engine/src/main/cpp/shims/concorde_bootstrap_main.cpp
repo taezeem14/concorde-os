@@ -330,23 +330,29 @@ int bootContainerLoop(
     ::setenv("ANDROID_DATA", (rootfsDir + "/data").c_str(), 1);
     ::setenv("TMPDIR", (rootfsDir + "/tmp").c_str(), 1);
 
-    // Opportunistic unprivileged namespace isolation hook (non-fatal on SELinux-enforcing stock kernels)
+    // Opportunistic namespace isolation only when privileged or explicitly opted in.
+    // On stock unprivileged Android 9-16 builds, Zygote's seccomp-bpf filter can kill
+    // processes calling unshare(CLONE_NEWUSER | CLONE_NEWNS) directly with SIGSYS.
 #if defined(CLONE_NEWUSER) && defined(CLONE_NEWNS)
-    const uid_t hostUid = ::getuid();
-    const gid_t hostGid = ::getgid();
-    if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0) {
-        auto writeProcText = [](const char* path, const std::string& value) {
-            const int pfd = ::open(path, O_WRONLY | O_CLOEXEC);
-            if (pfd >= 0) {
-                const ssize_t ignored = ::write(pfd, value.data(), value.size());
-                (void)ignored;
-                ::close(pfd);
-            }
-        };
-        writeProcText("/proc/self/setgroups", "deny");
-        writeProcText("/proc/self/uid_map", "0 " + std::to_string(static_cast<unsigned int>(hostUid)) + " 1\n");
-        writeProcText("/proc/self/gid_map", "0 " + std::to_string(static_cast<unsigned int>(hostGid)) + " 1\n");
-        BOOT_LOGI("Entered isolated user+mount namespace for rootfs=%s", rootfsDir.c_str());
+    const char* unshareOptIn = std::getenv("CONCORDE_ENABLE_UNSHARE");
+    const bool tryUnshare = (::geteuid() == 0) || (unshareOptIn != nullptr && std::strcmp(unshareOptIn, "1") == 0);
+    if (tryUnshare) {
+        const uid_t hostUid = ::getuid();
+        const gid_t hostGid = ::getgid();
+        if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0) {
+            auto writeProcText = [](const char* path, const std::string& value) {
+                const int pfd = ::open(path, O_WRONLY | O_CLOEXEC);
+                if (pfd >= 0) {
+                    const ssize_t ignored = ::write(pfd, value.data(), value.size());
+                    (void)ignored;
+                    ::close(pfd);
+                }
+            };
+            writeProcText("/proc/self/setgroups", "deny");
+            writeProcText("/proc/self/uid_map", "0 " + std::to_string(static_cast<unsigned int>(hostUid)) + " 1\n");
+            writeProcText("/proc/self/gid_map", "0 " + std::to_string(static_cast<unsigned int>(hostGid)) + " 1\n");
+            BOOT_LOGI("Entered isolated user+mount namespace for rootfs=%s", rootfsDir.c_str());
+        }
     }
 #endif
     (void)::chdir(rootfsDir.c_str());

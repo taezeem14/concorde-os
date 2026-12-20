@@ -527,7 +527,7 @@ fun FluidCloudPill(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(animatedProgress)
+                                    .fillMaxWidth(animatedProgress.coerceIn(0f, 1f))
                                     .fillMaxHeight()
                                     .clip(CircleShape)
                                     .background(accentColor),
@@ -692,7 +692,7 @@ fun OxygenBentoTile(
                 ) {
                     Box(
                         modifier = Modifier
-                            .fillMaxWidth(animatedProgress)
+                            .fillMaxWidth(animatedProgress.coerceIn(0f, 1f))
                             .fillMaxHeight()
                             .clip(CircleShape)
                             .background(accentColor),

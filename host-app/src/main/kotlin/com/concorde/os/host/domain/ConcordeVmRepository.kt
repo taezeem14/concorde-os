@@ -1109,12 +1109,20 @@ class ConcordeVmRepository(
     private fun sendRawJsonRpcToSudSocketIfPresent(socketFile: File, jsonRpcPayload: String) {
         if (!socketFile.exists()) return
         runCatching {
+            val payloadBytes = jsonRpcPayload.toByteArray(StandardCharsets.UTF_8)
+            val len = payloadBytes.size
+            val header = byteArrayOf(
+                ((len ushr 24) and 0xFF).toByte(),
+                ((len ushr 16) and 0xFF).toByte(),
+                ((len ushr 8) and 0xFF).toByte(),
+                (len and 0xFF).toByte(),
+            )
             LocalSocket().use { socket ->
                 socket.connect(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
                 socket.soTimeout = 1000
                 socket.outputStream.use { out ->
-                    out.write(jsonRpcPayload.toByteArray(StandardCharsets.UTF_8))
-                    out.write('\n'.code)
+                    out.write(header)
+                    out.write(payloadBytes)
                     out.flush()
                 }
             }

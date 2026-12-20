@@ -738,7 +738,7 @@ private fun GuestSurfaceViewport(
                         activeHolder = holder
                         surfaceW = width
                         surfaceH = height
-                        if (currentRunning && width > 0 && height > 0) {
+                        if (currentRunning && holder.surface?.isValid == true && width > 0 && height > 0) {
                             viewModel.attachGuestSurface(
                                 currentVm.id,
                                 holder.surface,

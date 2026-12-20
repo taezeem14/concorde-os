@@ -87,21 +87,28 @@ EngineStatus SurfaceCompositor::configureSharedMemory(
     int fd = -1;
     std::string fallbackPath;
 
-    // 1. Primary Android 10-16 zero-copy shared memory path: Linux memfd_create syscall
-#if defined(__NR_memfd_create)
-    fd = static_cast<int>(::syscall(__NR_memfd_create, "concorde_fb_ring", MFD_CLOEXEC));
-    if (fd >= 0) {
-        if (::ftruncate(fd, static_cast<off_t>(totalBytes)) != 0) {
-            ::close(fd);
-            fd = -1;
-        }
-    }
+    // 1. Primary Android 9-16 zero-copy shared memory path: official NDK ASharedMemory_create
+    // (uses ashmem on API 28 and memfd on API 29+ without raw syscalls blocked by Zygote seccomp-bpf).
+#if defined(__ANDROID__)
+    fd = ASharedMemory_create("concorde_fb_ring", totalBytes);
 #endif
 
-    // 2. Fallback to Android NDK ASharedMemory (ashmem / sharedmem wrapper)
-#if defined(__ANDROID__)
+    // 2. Fallback / non-Android Linux path: memfd_create (guarded to API 29+ on Android)
+#if defined(__NR_memfd_create)
     if (fd < 0) {
-        fd = ASharedMemory_create("concorde_fb_ring", totalBytes);
+#if defined(__ANDROID__)
+        if (__builtin_available(android 29, *)) {
+            fd = static_cast<int>(::syscall(__NR_memfd_create, "concorde_fb_ring", MFD_CLOEXEC));
+        }
+#else
+        fd = static_cast<int>(::syscall(__NR_memfd_create, "concorde_fb_ring", MFD_CLOEXEC));
+#endif
+        if (fd >= 0) {
+            if (::ftruncate(fd, static_cast<off_t>(totalBytes)) != 0) {
+                ::close(fd);
+                fd = -1;
+            }
+        }
     }
 #endif
 

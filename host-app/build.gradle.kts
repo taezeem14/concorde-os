@@ -14,8 +14,8 @@ android {
         applicationId = "com.concorde.os.host"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1610
-        versionName = "16.1.0-mach1"
+        versionCode = 1611
+        versionName = "16.1.1-mach1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
