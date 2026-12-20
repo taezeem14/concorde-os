@@ -3,6 +3,7 @@ package com.concorde.os.design.theme
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.Typography
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -81,6 +82,13 @@ fun ConcordeOxygenTheme(
     val palette = if (darkTheme) DarkOxygenPalette else LightOxygenPalette
     val colorScheme = palette.toMaterialColorScheme()
 
+    val materialShapes = Shapes(
+        small = OxygenShapes.iconTileShape,
+        medium = OxygenShapes.groupedCardShape,
+        large = OxygenShapes.bentoShape,
+        extraLarge = OxygenShapes.controlCenterShape,
+    )
+
     CompositionLocalProvider(
         LocalOxygenColors provides palette,
         LocalOxygenTypography provides OneSansTypography,
@@ -89,6 +97,7 @@ fun ConcordeOxygenTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = OneSansTypography,
+            shapes = materialShapes,
             content = content,
         )
     }

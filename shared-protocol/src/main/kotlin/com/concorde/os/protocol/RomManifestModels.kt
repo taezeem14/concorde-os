@@ -24,6 +24,7 @@ data class RomManifest(
     @JsonNames("manifest_url")
     val manifestUrl: String = DEFAULT_ROM_MANIFEST_URL,
     val releases: List<RomReleaseEntry> = emptyList(),
+    val isFallbackCatalog: Boolean = false,
 ) {
     /**
      * Resolves the release entry matching [latestVersion] (falling back to the first release if needed).
@@ -105,12 +106,14 @@ data class RomReleaseEntry(
         get() = androidBaseVersion
 
     /**
-     * Validates that [sha256] is a well-formed 64-character lowercase/uppercase hexadecimal digest.
+     * Validates that [sha256] is a well-formed 64-character hexadecimal digest and not an all-zero placeholder.
      */
     fun hasValidSha256Format(): Boolean =
-        sha256.length == 64 && sha256.all { ch ->
-            ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
-        }
+        sha256.length == 64 &&
+            sha256.all { ch ->
+                ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
+            } &&
+            !sha256.all { it == '0' }
 }
 
 /**

@@ -6,6 +6,8 @@ import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 
 /**
  * ConcordeOS (OxygenOS 16 Edition) color token palette.
@@ -47,7 +49,7 @@ val DarkOxygenPalette = OxygenColorTokens(
     warningAmber = Color(0xFFF5A623),
     textPrimary = Color(0xFFF5F5F7),
     textSecondary = Color(0xFF9E9EA6),
-    textTertiary = Color(0xFF6E6E77),
+    textTertiary = Color(0xFF8A8A94),
     hairlineDivider = Color(0x1FFFFFFF),
     isDark = true,
 )
@@ -60,17 +62,47 @@ val LightOxygenPalette = OxygenColorTokens(
     elevatedCard = Color(0xFFFFFFFF),
     secondaryContainer = Color(0xFFEFEFF2),
     frostedGlass = Color(0xBFFFFFFF),
-    glassSpecularBorder = Color(0x66FFFFFF),
+    glassSpecularBorder = Color(0x1F000000),
     signatureRed = Color(0xFFEB0028),
     oxygenBlue = Color(0xFF1A73E8),
     trinityEmerald = Color(0xFF1DB954),
     warningAmber = Color(0xFFF5A623),
     textPrimary = Color(0xFF111114),
     textSecondary = Color(0xFF686873),
-    textTertiary = Color(0xFF9494A0),
+    textTertiary = Color(0xFF62626E),
     hairlineDivider = Color(0x14000000),
     isDark = false,
 )
+
+/**
+ * Returns a WCAG-compliant foreground color (`#111114` or `Color.White`) to render on top
+ * of a filled [accent] surface.
+ */
+fun oxygenOnAccent(accent: Color): Color =
+    if (accent.luminance() > 0.35f) Color(0xFF111114) else Color.White
+
+/**
+ * Returns a readable semantic text tint derived from [accent] for the active theme polarity.
+ */
+fun oxygenSemanticText(accent: Color, isDark: Boolean): Color {
+    return if (isDark) {
+        when (accent) {
+            DarkOxygenPalette.signatureRed -> Color(0xFFFF5C77)
+            DarkOxygenPalette.oxygenBlue -> Color(0xFF64A8FF)
+            DarkOxygenPalette.trinityEmerald -> Color(0xFF3FD976)
+            DarkOxygenPalette.warningAmber -> Color(0xFFFFBD4A)
+            else -> if (accent.luminance() < 0.28f) lerp(accent, Color.White, 0.42f) else accent
+        }
+    } else {
+        when (accent) {
+            LightOxygenPalette.trinityEmerald -> Color(0xFF0D7A36)
+            LightOxygenPalette.warningAmber -> Color(0xFF9E6300)
+            LightOxygenPalette.signatureRed -> Color(0xFFC40022)
+            LightOxygenPalette.oxygenBlue -> Color(0xFF0B57D0)
+            else -> if (accent.luminance() > 0.17f) lerp(accent, Color.Black, 0.45f) else accent
+        }
+    }
+}
 
 val LocalOxygenColors = staticCompositionLocalOf { DarkOxygenPalette }
 
@@ -93,7 +125,7 @@ internal fun OxygenColorTokens.toMaterialColorScheme(): ColorScheme {
             onSurface = textPrimary,
             surfaceVariant = secondaryContainer,
             onSurfaceVariant = textSecondary,
-            outline = hairlineDivider,
+            outline = Color(0x38FFFFFF),
             outlineVariant = glassSpecularBorder,
             error = signatureRed,
             onError = Color.White,
@@ -109,14 +141,14 @@ internal fun OxygenColorTokens.toMaterialColorScheme(): ColorScheme {
             secondaryContainer = secondaryContainer,
             onSecondaryContainer = textPrimary,
             tertiary = trinityEmerald,
-            onTertiary = Color.White,
+            onTertiary = Color.Black,
             background = canvas,
             onBackground = textPrimary,
             surface = elevatedCard,
             onSurface = textPrimary,
             surfaceVariant = secondaryContainer,
             onSurfaceVariant = textSecondary,
-            outline = hairlineDivider,
+            outline = Color(0x2E000000),
             outlineVariant = glassSpecularBorder,
             error = signatureRed,
             onError = Color.White,
