@@ -106,6 +106,9 @@ jobs:
             echo "$KEYSTORE_BASE64" | base64 -d > /tmp/concorde-release.jks
             "$ZIPALIGN" -f -p 4 "$RELEASE_APK" /tmp/host-aligned.apk
             "$APKSIGNER" sign \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
               --ks /tmp/concorde-release.jks \
               --ks-pass "env:KEYSTORE_PASSWORD" \
               --ks-key-alias "${KEY_ALIAS:-concorde}" \
@@ -124,6 +127,9 @@ jobs:
               -dname "CN=ConcordeOS CI,O=ConcordeOS,C=US"
             "$ZIPALIGN" -f -p 4 "$RELEASE_APK" /tmp/host-aligned.apk
             "$APKSIGNER" sign \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
               --ks /tmp/concorde-ci.jks \
               --ks-pass "pass:concorde-ci" \
               --key-pass "pass:concorde-ci" \
