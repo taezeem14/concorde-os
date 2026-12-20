@@ -17,8 +17,6 @@ import java.security.SecureRandom
 import java.util.Arrays
 import java.util.UUID
 import javax.crypto.Cipher
-import javax.crypto.CipherInputStream
-import javax.crypto.CipherOutputStream
 import javax.crypto.spec.GCMParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
@@ -180,11 +178,22 @@ class EncryptedSnapshotEngine(
 
             FileOutputStream(destEncrypted).use { fos ->
                 fos.write(headerBytes)
-                CipherOutputStream(fos, cipher).use { cos ->
-                    FileInputStream(sourcePlain).use { fis ->
-                        fis.copyTo(cos, bufferSize = IO_BUFFER_SIZE)
+                FileInputStream(sourcePlain).use { fis ->
+                    val buffer = ByteArray(IO_BUFFER_SIZE)
+                    while (true) {
+                        val read = fis.read(buffer)
+                        if (read < 0) break
+                        val chunk = cipher.update(buffer, 0, read)
+                        if (chunk != null && chunk.isNotEmpty()) {
+                            fos.write(chunk)
+                        }
                     }
                 }
+                val finalBlock = cipher.doFinal()
+                if (finalBlock != null && finalBlock.isNotEmpty()) {
+                    fos.write(finalBlock)
+                }
+                fos.flush()
                 fos.fd.sync()
             }
         } finally {
@@ -241,16 +250,23 @@ class EncryptedSnapshotEngine(
                 )
                 cipher.updateAAD(headerBytes)
 
-                // Buffer into a staging output only after full GCM tag verification completes.
+                // Stream through Cipher directly so AEADBadTagException is never swallowed
+                // by CipherInputStream on older Android/Conscrypt builds, and flush/sync before close.
                 FileOutputStream(destPlain).use { fos ->
-                    CipherInputStream(fis, cipher).use { cis ->
-                        val buffer = ByteArray(IO_BUFFER_SIZE)
-                        while (true) {
-                            val read = cis.read(buffer)
-                            if (read < 0) break
-                            fos.write(buffer, 0, read)
+                    val buffer = ByteArray(IO_BUFFER_SIZE)
+                    while (true) {
+                        val read = fis.read(buffer)
+                        if (read < 0) break
+                        val chunk = cipher.update(buffer, 0, read)
+                        if (chunk != null && chunk.isNotEmpty()) {
+                            fos.write(chunk)
                         }
                     }
+                    val finalBlock = cipher.doFinal()
+                    if (finalBlock != null && finalBlock.isNotEmpty()) {
+                        fos.write(finalBlock)
+                    }
+                    fos.flush()
                     fos.fd.sync()
                 }
             }
