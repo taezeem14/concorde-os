@@ -62,7 +62,18 @@ jobs:
       - name: Build Debug & Release APKs
         run: |
           chmod +x gradlew
-          ./gradlew :host-app:assembleDebug :host-app:assembleRelease --stacktrace
+          set -o pipefail
+          if ! ./gradlew :host-app:assembleDebug :host-app:assembleRelease --stacktrace 2>&1 | tee /tmp/gradle-host.log; then
+            python3 - <<'PY'
+          import pathlib, re
+          lines = pathlib.Path("/tmp/gradle-host.log").read_text(errors="replace").splitlines()
+          hits = [ln for ln in lines if re.search(r"(^e: |error:|FAILED|FAILURE:|What went wrong|Caused by:|> .*)", ln)]
+          for ln in hits[:15]:
+              safe = ln.replace("%", "%25").replace("\r", "").replace("\n", " ")[:300]
+              print(f"::error title=GradleHost::{safe}")
+          PY
+            exit 1
+          fi
 
       - name: Stage, sign release APK (if unsigned) & generate SHA256SUMS
         env:

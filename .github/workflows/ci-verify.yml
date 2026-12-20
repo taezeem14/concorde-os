@@ -116,20 +116,43 @@ jobs:
       - name: Run unit tests across all modules
         run: |
           chmod +x gradlew
-          ./gradlew \
+          set -o pipefail
+          if ! ./gradlew \
             :shared-protocol:test \
             :shared-design:testDebugUnitTest \
             :native-engine:testDebugUnitTest \
             :host-app:testDebugUnitTest \
-            --stacktrace
+            --stacktrace 2>&1 | tee /tmp/gradle-test.log; then
+            echo "=== Gradle Failure Summary ==="
+            python3 - <<'PY'
+          import pathlib, re
+          lines = pathlib.Path("/tmp/gradle-test.log").read_text(errors="replace").splitlines()
+          hits = [ln for ln in lines if re.search(r"(^e: |error:|FAILED|FAILURE:|What went wrong|Caused by:|> .*)", ln)]
+          for ln in hits[:15]:
+              safe = ln.replace("%", "%25").replace("\r", "").replace("\n", " ")[:300]
+              print(f"::error title=GradleTest::{safe}")
+          PY
+            exit 1
+          fi
 
       - name: Compile NDK + Host App + all 5 ROM Suite APKs (Debug)
         run: |
-          ./gradlew \
+          set -o pipefail
+          if ! ./gradlew \
             :host-app:assembleDebug \
             :rom-apps:concorde-launcher:assembleDebug \
             :rom-apps:concorde-systemui:assembleDebug \
             :rom-apps:concorde-settings:assembleDebug \
             :rom-apps:concorde-superuser:assembleDebug \
             :rom-apps:concorde-terminal:assembleDebug \
-            --stacktrace
+            --stacktrace 2>&1 | tee /tmp/gradle-assemble.log; then
+            python3 - <<'PY'
+          import pathlib, re
+          lines = pathlib.Path("/tmp/gradle-assemble.log").read_text(errors="replace").splitlines()
+          hits = [ln for ln in lines if re.search(r"(^e: |error:|FAILED|FAILURE:|What went wrong|Caused by:|> .*)", ln)]
+          for ln in hits[:15]:
+              safe = ln.replace("%", "%25").replace("\r", "").replace("\n", " ")[:300]
+              print(f"::error title=GradleAssemble::{safe}")
+          PY
+            exit 1
+          fi
