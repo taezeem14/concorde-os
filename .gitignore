@@ -1,0 +1,38 @@
+# Gradle & Android build outputs
+.gradle/
+**/build/
+local.properties
+.idea/
+*.iml
+
+# NDK / CMake native build directories
+.cxx/
+.externalNativeBuild/
+
+# Gradle wrapper JAR (self-bootstrapped by gradlew / gradlew.bat)
+gradle/wrapper/gradle-wrapper.jar
+!gradle/wrapper/gradle-wrapper.properties
+
+# Python bytecode & tool caches
+**/__pycache__/
+.pytest_cache/
+.ruff_cache/
+*.pyc
+
+# Heavy ROM images, rootfs archives & build scratch directories
+*.img
+*.raw
+*.tar.zst
+*.zst
+rom-builder/work/
+rom-builder/out/
+rom-builder/apks/*.apk
+
+# Signing keys & local orchestration prompt
+*.jks
+*.keystore
+Prompt.md
+
+# OS metadata
+.DS_Store
+Thumbs.db
