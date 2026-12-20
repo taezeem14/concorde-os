@@ -187,6 +187,9 @@ fun ConcordeSystemUiScreen(
             Spacer(modifier = Modifier.height(6.dp))
 
             // Top-center Fluid Cloud (Live Alerts) Capsule
+            val overflowAlerts = remember(cloudSnapshot.queuedAlerts, cloudSnapshot.primaryAlert) {
+                cloudSnapshot.queuedAlerts.filter { it.alertId != cloudSnapshot.primaryAlert?.alertId }
+            }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -198,8 +201,8 @@ fun ConcordeSystemUiScreen(
                     val accent = parseHexColor(primary.accentHex, OxygenTheme.colors.signatureRed)
                     FluidCloudPill(
                         title = primary.title,
-                        subtitle = if (cloudSnapshot.secondaryAlerts.isNotEmpty() && !cloudSnapshot.isExpanded) {
-                            "${primary.subtitle} (+${cloudSnapshot.secondaryAlerts.size})"
+                        subtitle = if (overflowAlerts.isNotEmpty() && !cloudSnapshot.isExpanded) {
+                            "${primary.subtitle} (+${overflowAlerts.size})"
                         } else {
                             primary.subtitle
                         },
@@ -265,7 +268,7 @@ fun ConcordeSystemUiScreen(
 
             // Secondary queued alerts strip when expanded
             AnimatedVisibility(
-                visible = cloudSnapshot.isExpanded && cloudSnapshot.secondaryAlerts.isNotEmpty(),
+                visible = cloudSnapshot.isExpanded && overflowAlerts.isNotEmpty(),
                 enter = fadeIn(),
                 exit = fadeOut(),
             ) {
@@ -273,7 +276,7 @@ fun ConcordeSystemUiScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    items(cloudSnapshot.secondaryAlerts, key = { it.alertId }) { alert ->
+                    items(overflowAlerts, key = { it.alertId }) { alert ->
                         Surface(
                             shape = CircleShape,
                             color = OxygenTheme.colors.elevatedCard,

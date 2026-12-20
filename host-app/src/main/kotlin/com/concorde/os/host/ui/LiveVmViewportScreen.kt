@@ -97,6 +97,7 @@ import com.concorde.os.design.motion.oxygenPressScale
 import com.concorde.os.design.theme.OxygenShapes
 import com.concorde.os.design.theme.OxygenTheme
 import com.concorde.os.design.theme.RedOneText
+import com.concorde.os.host.data.VmInstanceEntity
 import com.concorde.os.protocol.ConcordeControlMessage.TrinityTelemetryEvent
 import com.concorde.os.protocol.FluidAlertCategory
 import com.concorde.os.protocol.FluidCloudSnapshot
