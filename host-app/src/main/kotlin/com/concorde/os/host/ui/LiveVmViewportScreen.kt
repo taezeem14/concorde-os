@@ -48,24 +48,31 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -85,6 +92,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -94,6 +102,7 @@ import com.concorde.os.design.components.FluidCloudPill
 import com.concorde.os.design.glass.OxygenGlassSurface
 import com.concorde.os.design.motion.fluidCloudSpring
 import com.concorde.os.design.motion.oxygenPressScale
+import com.concorde.os.design.theme.ConcordeMonoFontFamily
 import com.concorde.os.design.theme.OxygenShapes
 import com.concorde.os.design.theme.OxygenTheme
 import com.concorde.os.design.theme.RedOneText
@@ -102,6 +111,7 @@ import com.concorde.os.protocol.ConcordeControlMessage.TrinityTelemetryEvent
 import com.concorde.os.protocol.FluidAlertCategory
 import com.concorde.os.protocol.FluidCloudSnapshot
 import com.concorde.os.protocol.RootVerdict
+import kotlinx.coroutines.delay
 import java.io.IOException
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -121,6 +131,23 @@ fun LiveVmViewportScreen(
     val clipboardManager = LocalClipboardManager.current
     var controlsExpanded by remember { mutableStateOf(false) }
     var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
+    var showDiagDialog by remember { mutableStateOf(false) }
+    var diagText by remember { mutableStateOf("") }
+    var diagLoading by remember { mutableStateOf(false) }
+    var diagRefreshKey by remember { mutableIntStateOf(0) }
+    var wayondroidFrameReady by remember(vm?.id) { mutableStateOf(false) }
+    val isWayondroid = remember(vm?.id, vm?.romVersion, vm?.installedRootfsPath) {
+        vm != null && viewModel.isWayondroidVm(vm)
+    }
+
+    LaunchedEffect(showDiagDialog, vm?.id, diagRefreshKey) {
+        val target = vm
+        if (showDiagDialog && target != null) {
+            diagLoading = true
+            diagText = viewModel.fetchWayondroidDiagnostics(target.id)
+            diagLoading = false
+        }
+    }
 
     val fileDropLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -144,14 +171,66 @@ fun LiveVmViewportScreen(
     ) {
         if (vm != null && (running || transitioning)) {
             // Keyed per VM so switching instances cleanly re-binds SurfaceHolder & listeners.
-            key(vm.id) {
+            key(vm.id, isWayondroid) {
                 GuestSurfaceViewport(
                     vm = vm,
                     running = running || transitioning,
+                    isWayondroid = isWayondroid,
                     viewModel = viewModel,
                     onSurfaceViewReady = { surfaceViewRef = it },
+                    onWayondroidDisplayState = { wayondroidFrameReady = it },
                     modifier = Modifier.fillMaxSize(),
                 )
+            }
+            if (isWayondroid && !wayondroidFrameReady) {
+                Box(
+                    modifier = Modifier.fillMaxSize(),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    OxygenGlassSurface(
+                        shape = OxygenShapes.bentoShape,
+                        blurRadius = 18.dp,
+                        glassColor = Color(0xCC111116),
+                        specularBorderColor = OxygenTheme.colors.oxygenBlue.copy(alpha = 0.45f),
+                        contentPadding = PaddingValues(horizontal = 22.dp, vertical = 18.dp),
+                    ) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(28.dp),
+                                strokeWidth = 2.8.dp,
+                                color = OxygenTheme.colors.oxygenBlue,
+                            )
+                            Text(
+                                text = "Starting Android 13 (Wayondroid)…",
+                                style = OxygenTheme.typography.titleSmall,
+                                color = Color(0xFFF5F5F7),
+                            )
+                            Text(
+                                text = "First boot extracts system.img & compiles ART caches.\nWaiting for vine_wl display buffer…",
+                                style = OxygenTheme.typography.bodySmall,
+                                color = Color(0xFFA2A2AE),
+                                textAlign = TextAlign.Center,
+                            )
+                            TextButton(onClick = { showDiagDialog = true }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.BugReport,
+                                    contentDescription = null,
+                                    tint = OxygenTheme.colors.oxygenBlue,
+                                    modifier = Modifier.size(16.dp),
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "View Guest Logs",
+                                    color = OxygenTheme.colors.oxygenBlue,
+                                    style = OxygenTheme.typography.labelLarge,
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -477,6 +556,40 @@ fun LiveVmViewportScreen(
                                 }
 
                                 Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CapsuleActionChip(
+                                        icon = Icons.Rounded.BugReport,
+                                        label = "Logs",
+                                        accent = OxygenTheme.colors.oxygenBlue,
+                                        onClick = {
+                                            controlsExpanded = false
+                                            showDiagDialog = true
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    CapsuleActionChip(
+                                        icon = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        label = "Guest Back",
+                                        accent = OxygenTheme.colors.trinityEmerald,
+                                        onClick = {
+                                            viewModel.sendGuestKeyTap(vm.id, KeyEvent.KEYCODE_BACK)
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    CapsuleActionChip(
+                                        icon = Icons.Rounded.Home,
+                                        label = "Guest Home",
+                                        accent = OxygenTheme.colors.warningAmber,
+                                        onClick = {
+                                            viewModel.sendGuestKeyTap(vm.id, KeyEvent.KEYCODE_HOME)
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+
+                                Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .heightIn(min = 40.dp)
@@ -670,6 +783,17 @@ fun LiveVmViewportScreen(
                     )
 
                     SidebarActionRow(
+                        icon = Icons.Rounded.BugReport,
+                        title = "Guest Diagnostics",
+                        subtitle = if (isWayondroid) "Wayondroid diag & logs" else "Runtime log summary",
+                        accent = OxygenTheme.colors.oxygenBlue,
+                        onClick = {
+                            viewModel.setSmartSidebarOpen(false)
+                            showDiagDialog = true
+                        },
+                    )
+
+                    SidebarActionRow(
                         icon = Icons.AutoMirrored.Rounded.ArrowBack,
                         title = "Control Deck",
                         subtitle = "Exit live viewport",
@@ -682,6 +806,90 @@ fun LiveVmViewportScreen(
                 }
             }
         }
+
+        if (showDiagDialog && vm != null) {
+            AlertDialog(
+                onDismissRequest = { showDiagDialog = false },
+                containerColor = OxygenTheme.colors.elevatedCard,
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.BugReport,
+                            contentDescription = null,
+                            tint = OxygenTheme.colors.oxygenBlue,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Text(
+                            text = "Guest Diagnostics",
+                            style = OxygenTheme.typography.titleLarge,
+                            color = OxygenTheme.colors.textPrimary,
+                        )
+                    }
+                },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 120.dp, max = 380.dp)
+                            .verticalScroll(rememberScrollState()),
+                    ) {
+                        if (diagLoading) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(18.dp),
+                                    strokeWidth = 2.dp,
+                                    color = OxygenTheme.colors.oxygenBlue,
+                                )
+                                Text(
+                                    text = "Collecting guest logs…",
+                                    style = OxygenTheme.typography.bodySmall,
+                                    color = OxygenTheme.colors.textSecondary,
+                                )
+                            }
+                        } else {
+                            SelectionContainer {
+                                Text(
+                                    text = diagText.ifBlank { "No diagnostic output yet." },
+                                    style = OxygenTheme.typography.bodySmall.copy(fontFamily = ConcordeMonoFontFamily),
+                                    color = OxygenTheme.colors.textPrimary,
+                                )
+                            }
+                        }
+                    }
+                },
+                confirmButton = {
+                    TextButton(onClick = {
+                        clipboardManager.setText(AnnotatedString(diagText))
+                        viewModel.showToast("Diagnostics copied")
+                    }) {
+                        Icon(
+                            imageVector = Icons.Rounded.ContentCopy,
+                            contentDescription = null,
+                            modifier = Modifier.size(16.dp),
+                            tint = OxygenTheme.colors.oxygenBlue,
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(text = "Copy", color = OxygenTheme.colors.oxygenBlue)
+                    }
+                },
+                dismissButton = {
+                    Row {
+                        TextButton(onClick = { diagRefreshKey++ }) {
+                            Text(text = "Refresh", color = OxygenTheme.colors.textPrimary)
+                        }
+                        TextButton(onClick = { showDiagDialog = false }) {
+                            Text(text = "Close", color = OxygenTheme.colors.textSecondary)
+                        }
+                    }
+                },
+            )
+        }
     }
 }
 
@@ -689,28 +897,52 @@ fun LiveVmViewportScreen(
 private fun GuestSurfaceViewport(
     vm: VmInstanceEntity,
     running: Boolean,
+    isWayondroid: Boolean,
     viewModel: ConcordeHostViewModel,
     onSurfaceViewReady: (SurfaceView?) -> Unit,
+    onWayondroidDisplayState: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     val currentVm by rememberUpdatedState(vm)
     val currentRunning by rememberUpdatedState(running)
+    val currentIsWayondroid by rememberUpdatedState(isWayondroid)
     var activeHolder by remember { mutableStateOf<SurfaceHolder?>(null) }
     var surfaceW by remember { mutableIntStateOf(0) }
     var surfaceH by remember { mutableIntStateOf(0) }
 
     // Re-attach cleanly whenever running state or guest resolution/DPI changes.
-    LaunchedEffect(vm.id, running, vm.resolutionWidth, vm.resolutionHeight, vm.dpi, surfaceW, surfaceH) {
+    LaunchedEffect(vm.id, running, isWayondroid, vm.resolutionWidth, vm.resolutionHeight, vm.dpi, vm.fpsCap, surfaceW, surfaceH) {
         val holder = activeHolder
-        if (running && holder != null && holder.surface?.isValid == true && surfaceW > 0 && surfaceH > 0) {
+        if (!running || holder == null || holder.surface?.isValid != true || surfaceW <= 0 || surfaceH <= 0) {
+            onWayondroidDisplayState(false)
+            return@LaunchedEffect
+        }
+        if (isWayondroid) {
+            onWayondroidDisplayState(false)
+            // Poll until vine_wl creates shared/vinefb (first boot extracts ext4 images first).
+            while (holder.surface?.isValid == true) {
+                val handle = viewModel.openWayondroidDisplay(vm.id)
+                if (handle != 0L) {
+                    viewModel.attachWayondroidSurface(vm.id, holder.surface, vm.fpsCap)
+                    onWayondroidDisplayState(true)
+                    break
+                }
+                delay(350L)
+            }
+        } else {
             viewModel.attachGuestSurface(vm.id, holder.surface, surfaceW, surfaceH, vm.dpi)
         }
     }
 
-    DisposableEffect(vm.id) {
+    DisposableEffect(vm.id, isWayondroid) {
         onDispose {
             onSurfaceViewReady(null)
-            viewModel.detachGuestSurface(vm.id)
+            onWayondroidDisplayState(false)
+            if (isWayondroid) {
+                viewModel.closeWayondroidDisplay(vm.id)
+            } else {
+                viewModel.detachGuestSurface(vm.id)
+            }
         }
     }
 
@@ -739,13 +971,17 @@ private fun GuestSurfaceViewport(
                         surfaceW = width
                         surfaceH = height
                         if (currentRunning && holder.surface?.isValid == true && width > 0 && height > 0) {
-                            viewModel.attachGuestSurface(
-                                currentVm.id,
-                                holder.surface,
-                                width,
-                                height,
-                                currentVm.dpi,
-                            )
+                            if (currentIsWayondroid) {
+                                viewModel.attachWayondroidSurface(currentVm.id, holder.surface, currentVm.fpsCap)
+                            } else {
+                                viewModel.attachGuestSurface(
+                                    currentVm.id,
+                                    holder.surface,
+                                    width,
+                                    height,
+                                    currentVm.dpi,
+                                )
+                            }
                         }
                     }
 
@@ -755,67 +991,27 @@ private fun GuestSurfaceViewport(
                         }
                         surfaceW = 0
                         surfaceH = 0
-                        viewModel.detachGuestSurface(currentVm.id)
+                        onWayondroidDisplayState(false)
+                        if (currentIsWayondroid) {
+                            viewModel.detachWayondroidSurface(currentVm.id)
+                        } else {
+                            viewModel.detachGuestSurface(currentVm.id)
+                        }
                     }
                 })
 
                 setOnTouchListener { view, event ->
                     if (!currentRunning) return@setOnTouchListener false
-                    val actionMasked = event.actionMasked
-                    val eventTimeNs = event.eventTime * 1_000_000L
-                    val scaleX = if (view.width > 0) currentVm.resolutionWidth.toFloat() / view.width.toFloat() else 1f
-                    val scaleY = if (view.height > 0) currentVm.resolutionHeight.toFloat() / view.height.toFloat() else 1f
-
-                    when (actionMasked) {
-                        MotionEvent.ACTION_MOVE,
-                        MotionEvent.ACTION_CANCEL,
-                        -> {
-                            for (i in 0 until event.pointerCount) {
-                                viewModel.forwardTouch(
-                                    vmId = currentVm.id,
-                                    action = actionMasked,
-                                    pointerId = event.getPointerId(i),
-                                    x = event.getX(i) * scaleX,
-                                    y = event.getY(i) * scaleY,
-                                    pressure = event.getPressure(i),
-                                    eventTimeNs = eventTimeNs,
-                                )
-                            }
-                        }
-
-                        MotionEvent.ACTION_POINTER_DOWN,
-                        MotionEvent.ACTION_POINTER_UP,
-                        -> {
-                            val idx = event.actionIndex
-                            viewModel.forwardTouch(
-                                vmId = currentVm.id,
-                                action = actionMasked,
-                                pointerId = event.getPointerId(idx),
-                                x = event.getX(idx) * scaleX,
-                                y = event.getY(idx) * scaleY,
-                                pressure = event.getPressure(idx),
-                                eventTimeNs = eventTimeNs,
-                            )
-                        }
-
-                        MotionEvent.ACTION_DOWN,
-                        MotionEvent.ACTION_UP,
-                        -> {
-                            if (event.pointerCount > 0) {
-                                viewModel.forwardTouch(
-                                    vmId = currentVm.id,
-                                    action = actionMasked,
-                                    pointerId = event.getPointerId(0),
-                                    x = event.getX(0) * scaleX,
-                                    y = event.getY(0) * scaleY,
-                                    pressure = event.getPressure(0),
-                                    eventTimeNs = eventTimeNs,
-                                )
-                            }
-                            if (actionMasked == MotionEvent.ACTION_UP) {
-                                view.performClick()
-                            }
-                        }
+                    viewModel.forwardMotionEvent(
+                        vmId = currentVm.id,
+                        event = event,
+                        viewWidth = view.width,
+                        viewHeight = view.height,
+                        guestWidth = currentVm.resolutionWidth,
+                        guestHeight = currentVm.resolutionHeight,
+                    )
+                    if (event.actionMasked == MotionEvent.ACTION_UP) {
+                        view.performClick()
                     }
                     true
                 }

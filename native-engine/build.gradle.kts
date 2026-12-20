@@ -40,6 +40,31 @@ android {
     }
 }
 
+// Build tawcroot (MIT) and binderd (GPL-3.0) for the Wayondroid Android 13+ rootless engine.
+// Only runs on Linux/macOS hosts where bash + NDK clang are available (CI runs on ubuntu-latest).
+val isWindowsHost = org.gradle.internal.os.OperatingSystem.current().isWindows
+val wayondroidTawcScript = rootProject.file("third_party/wayondroid/tawcroot/build.sh")
+if (!isWindowsHost && wayondroidTawcScript.exists()) {
+    val ndkDirProvider = androidComponents.sdkComponents.ndkDirectory
+    for ((abi, scriptAbi) in listOf("arm64-v8a" to "aarch64", "x86_64" to "x86_64")) {
+        val buildTask = tasks.register<Exec>("buildTawcroot${scriptAbi.replaceFirstChar { it.uppercase() }}") {
+            workingDir = rootProject.projectDir
+            doFirst {
+                wayondroidTawcScript.setExecutable(true)
+                environment("ANDROID_NDK_HOME", ndkDirProvider.get().asFile.path)
+            }
+            commandLine("bash", "third_party/wayondroid/tawcroot/build.sh", "--abi=$scriptAbi")
+            inputs.file(wayondroidTawcScript)
+            inputs.dir(rootProject.file("third_party/wayondroid/tawcroot/src"))
+            inputs.dir(rootProject.file("third_party/wayondroid/tawcroot/include"))
+            inputs.dir(rootProject.file("third_party/wayondroid/tawcroot/binderd"))
+            outputs.file("$projectDir/src/main/jniLibs/$abi/libtawcroot.so")
+            outputs.file("$projectDir/src/main/jniLibs/$abi/libbinderd.so")
+        }
+        tasks.named("preBuild") { dependsOn(buildTask) }
+    }
+}
+
 dependencies {
     implementation(project(":shared-protocol"))
     implementation(libs.androidx.core.ktx)

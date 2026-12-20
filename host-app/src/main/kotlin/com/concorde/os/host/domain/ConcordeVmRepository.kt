@@ -3,8 +3,12 @@ package com.concorde.os.host.domain
 import android.content.Context
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
+import android.os.Build
+import android.view.KeyEvent
+import android.view.MotionEvent
 import android.view.Surface
 import com.concorde.os.engine.ConcordeNativeBridge
+import com.concorde.os.engine.WayondroidNativeBridge
 import com.concorde.os.host.data.EncryptedSnapshotEngine
 import com.concorde.os.host.data.IdentitySpooferManager
 import com.concorde.os.host.data.OtaDownloadState
@@ -13,6 +17,9 @@ import com.concorde.os.host.data.SnapshotEntity
 import com.concorde.os.host.data.TarZstArchiveExtractor
 import com.concorde.os.host.data.VmDatabase
 import com.concorde.os.host.data.VmInstanceEntity
+import com.concorde.os.host.data.WaydroidImageVariant
+import com.concorde.os.host.data.WaydroidInstallState
+import com.concorde.os.host.data.WaydroidRomInstaller
 import com.concorde.os.host.service.ConcordeVmService
 import com.concorde.os.protocol.BridgeDirection
 import com.concorde.os.protocol.ConcordeControlMessage
@@ -63,6 +70,7 @@ import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
+import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -79,6 +87,11 @@ class ConcordeVmRepository(
     private val archiveExtractor: TarZstArchiveExtractor = TarZstArchiveExtractor(),
     private val snapshotEngine: EncryptedSnapshotEngine = EncryptedSnapshotEngine(archiveExtractor, otaDownloader),
     private val identitySpoofer: IdentitySpooferManager = IdentitySpooferManager(),
+    private val waydroidInstaller: WaydroidRomInstaller = WaydroidRomInstaller(),
+    private val wayondroidClient: WayondroidEngineClient = WayondroidEngineClient(
+        nativeLibDirProvider = { context.applicationInfo?.nativeLibraryDir.orEmpty() },
+        instancesBaseDirProvider = { File(context.filesDir, "concorde/vms") },
+    ),
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val fluidCloud = FluidCloudStateMachine()
@@ -94,6 +107,9 @@ class ConcordeVmRepository(
     private val _otaState = MutableStateFlow<OtaDownloadState>(OtaDownloadState.Idle)
     val otaState: StateFlow<OtaDownloadState> = _otaState.asStateFlow()
 
+    private val _waydroidState = MutableStateFlow<WaydroidInstallState>(WaydroidInstallState.Idle)
+    val waydroidState: StateFlow<WaydroidInstallState> = _waydroidState.asStateFlow()
+
     val fluidCloudState: StateFlow<FluidCloudSnapshot> = fluidCloud.state
 
     private val _liveTelemetry = MutableStateFlow<Map<String, TrinityTelemetryEvent>>(emptyMap())
@@ -106,6 +122,9 @@ class ConcordeVmRepository(
     private val pendingRootPrompts = ConcurrentHashMap<String, String>() // alertId -> vmId
     private val bootTimestampsMs = ConcurrentHashMap<String, Long>()
     private val vmMutexes = ConcurrentHashMap<String, Mutex>()
+    private val activeWayondroidVms = ConcurrentHashMap.newKeySet<String>()
+    private val wayondroidDisplayHandles = ConcurrentHashMap<String, Long>()
+    private val wayondroidLastFrames = ConcurrentHashMap<String, Pair<Long, Long>>() // vmId -> (framesDrawn, timestampMs)
     private val defaultInstanceMutex = Mutex()
     private val reconcileMutex = Mutex()
     private val telemetryLock = Any()
@@ -117,6 +136,9 @@ class ConcordeVmRepository(
     private var activeOtaJob: Job? = null
 
     @Volatile
+    private var activeWaydroidJob: Job? = null
+
+    @Volatile
     private var activeOtaRelease: RomReleaseEntry? = null
 
     private var telemetryJob: Job? = null
@@ -125,7 +147,22 @@ class ConcordeVmRepository(
         scope.launch {
             runCatching { ensureReconciled() }
         }
+        scope.launch {
+            wayondroidClient.events.collect { event ->
+                handleWayondroidEvent(event)
+            }
+        }
     }
+
+    fun isWayondroidVm(vm: VmInstanceEntity): Boolean =
+        File(vmDir(vm.id), "system.img").isFile
+
+    fun isWayondroidEnginePackaged(): Boolean = wayondroidClient.isBinaryPackaged()
+
+    fun isWayondroidHostApi28Warning(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+
+    fun wayondroidVinefbPath(vmId: String): String =
+        File(vmDir(vmId), "shared/vinefb").absolutePath
 
     private fun vmMutex(vmId: String): Mutex = vmMutexes.computeIfAbsent(vmId) { Mutex() }
 
@@ -250,6 +287,10 @@ class ConcordeVmRepository(
                 )
 
                 val vmRoot = ensureVmDirectories(vmId)
+                if (isWayondroidVm(vm)) {
+                    return@withLock bootWayondroidInstanceLocked(vm, vmRoot)
+                }
+
                 val rootfs = effectiveRootfsDir(vm).apply { mkdirs() }
                 val socketDir = File(vmRoot, "run").apply { mkdirs() }
                 val nativeLibDir = context.applicationInfo?.nativeLibraryDir.orEmpty()
@@ -362,9 +403,203 @@ class ConcordeVmRepository(
         }
     }
 
+    private suspend fun bootWayondroidInstanceLocked(
+        vm: VmInstanceEntity,
+        vmRoot: File,
+    ): Result<Unit> {
+        val vmId = vm.id
+        if (!wayondroidClient.isBinaryPackaged()) {
+            val errorMsg = "Wayondroid native engine binaries are not packaged in this build."
+            vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_ERROR, vm.uptimeSeconds, 0L)
+            fluidCloud.upsert(
+                FluidCloudEvent(
+                    alertId = vmStatusAlertId(vmId),
+                    category = FluidAlertCategory.VM_STATUS,
+                    title = vm.name,
+                    subtitle = errorMsg,
+                    accentHex = "#EB0028",
+                    active = true,
+                ),
+            )
+            return Result.failure(IllegalStateException(errorMsg))
+        }
+
+        fluidCloud.upsert(
+            FluidCloudEvent(
+                alertId = vmStatusAlertId(vmId),
+                category = FluidAlertCategory.VM_STATUS,
+                title = vm.name,
+                subtitle = "Starting Wayondroid (tawcroot + binderd)…",
+                accentHex = "#EB0028",
+                progress = 0.25f,
+                active = true,
+            ),
+        )
+
+        val connectResult = wayondroidClient.ensureConnected()
+        if (connectResult.isFailure) {
+            val err = connectResult.exceptionOrNull()?.message ?: "Failed to start Wayondroid helper"
+            vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_ERROR, vm.uptimeSeconds, 0L)
+            fluidCloud.upsert(
+                FluidCloudEvent(
+                    alertId = vmStatusAlertId(vmId),
+                    category = FluidAlertCategory.VM_STATUS,
+                    title = vm.name,
+                    subtitle = err,
+                    accentHex = "#EB0028",
+                    active = true,
+                ),
+            )
+            return Result.failure(connectResult.exceptionOrNull() ?: IllegalStateException(err))
+        }
+
+        val ramBudget = vm.allocatedRamMb.coerceIn(512, 16384)
+        val refreshHz = vm.fpsCap.coerceIn(30, 120)
+        val startReply = wayondroidClient.request(
+            "start",
+            vmId,
+            vmRoot.absolutePath,
+            "width=${vm.resolutionWidth}",
+            "height=${vm.resolutionHeight}",
+            "dpi=${vm.dpi}",
+            "refresh=$refreshHz",
+            "ram_mb=$ramBudget",
+            timeoutMs = 45_000L,
+        )
+        if (!startReply.ok) {
+            val err = startReply.payload.ifBlank { "Wayondroid start failed" }
+            vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_ERROR, vm.uptimeSeconds, 0L)
+            fluidCloud.upsert(
+                FluidCloudEvent(
+                    alertId = vmStatusAlertId(vmId),
+                    category = FluidAlertCategory.VM_STATUS,
+                    title = vm.name,
+                    subtitle = err,
+                    accentHex = "#EB0028",
+                    active = true,
+                ),
+            )
+            return Result.failure(IllegalStateException(err))
+        }
+
+        activeWayondroidVms.add(vmId)
+        val nowMs = System.currentTimeMillis()
+        bootTimestampsMs[vmId] = nowMs
+        // rootless_server.cpp boots asynchronously and emits state=running or state=error via tick().
+        vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_BOOTING, vm.uptimeSeconds, nowMs)
+        fluidCloud.upsert(
+            FluidCloudEvent(
+                alertId = vmStatusAlertId(vmId),
+                category = FluidAlertCategory.VM_STATUS,
+                title = vm.name,
+                subtitle = "Booting Android 13 (first boot extracts & optimizes)…",
+                accentHex = "#1A73E8",
+                progress = 0.55f,
+                active = true,
+                actions = listOf("STOP"),
+            ),
+        )
+        runCatching {
+            ConcordeVmService.start(context, vmId, vm.name, vm.trinityMode)
+        }
+        startTelemetryLoopIfNeeded()
+        return Result.success(Unit)
+    }
+
+    private suspend fun handleWayondroidEvent(event: WayondroidEvent) {
+        when (event.name) {
+            "state" -> {
+                val vmId = event.fields.getOrNull(0) ?: return
+                val stateName = event.fields.getOrNull(1)?.lowercase(Locale.US) ?: return
+                val errorText = event.fields.getOrNull(2).orEmpty()
+                val vm = vmDao.getById(vmId) ?: return
+                when (stateName) {
+                    "booting" -> {
+                        activeWayondroidVms.add(vmId)
+                        vmDao.updateState(vmId, STATE_BOOTING)
+                        fluidCloud.upsert(
+                            FluidCloudEvent(
+                                alertId = vmStatusAlertId(vmId),
+                                category = FluidAlertCategory.VM_STATUS,
+                                title = vm.name,
+                                subtitle = "Booting Android 13…",
+                                accentHex = "#1A73E8",
+                                progress = 0.65f,
+                                active = true,
+                                actions = listOf("STOP"),
+                            ),
+                        )
+                    }
+                    "running" -> {
+                        activeWayondroidVms.add(vmId)
+                        val startMs = bootTimestampsMs.computeIfAbsent(vmId) { System.currentTimeMillis() }
+                        vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_RUNNING, vm.uptimeSeconds, startMs)
+                        fluidCloud.upsert(
+                            FluidCloudEvent(
+                                alertId = vmStatusAlertId(vmId),
+                                category = FluidAlertCategory.VM_STATUS,
+                                title = vm.name,
+                                subtitle = "Android 13 Running · ${vm.fpsCap.coerceIn(30, 120)} Hz",
+                                accentHex = "#00C853",
+                                active = true,
+                                actions = listOf("STOP"),
+                            ),
+                        )
+                        startTelemetryLoopIfNeeded()
+                    }
+                    "error" -> {
+                        activeWayondroidVms.remove(vmId)
+                        closeWayondroidDisplay(vmId)
+                        handleNativeExit(vm, STATE_ERROR, errorText.ifBlank { "Wayondroid guest exited with error" })
+                        stopServiceIfIdle()
+                    }
+                    "stopped" -> {
+                        activeWayondroidVms.remove(vmId)
+                        closeWayondroidDisplay(vmId)
+                        handleNativeExit(vm, STATE_STOPPED, null)
+                        stopServiceIfIdle()
+                    }
+                }
+            }
+            "helper_exit" -> {
+                val reason = event.fields.getOrNull(0)?.ifBlank { null } ?: "Wayondroid helper exited"
+                val activeIds = activeWayondroidVms.toList()
+                activeWayondroidVms.clear()
+                for (vmId in activeIds) {
+                    closeWayondroidDisplay(vmId)
+                    val vm = vmDao.getById(vmId)
+                    if (vm != null && (vm.state == STATE_BOOTING || vm.state == STATE_RUNNING)) {
+                        handleNativeExit(vm, STATE_ERROR, reason)
+                    }
+                }
+                if (activeIds.isNotEmpty()) {
+                    stopServiceIfIdle()
+                }
+            }
+        }
+    }
+
+    private suspend fun stopServiceIfIdle() {
+        val anyStillActive = vmDao.getAll().any { it.state == STATE_RUNNING || it.state == STATE_BOOTING }
+        if (!anyStillActive) {
+            synchronized(telemetryLock) {
+                telemetryJob?.cancel()
+                telemetryJob = null
+            }
+            runCatching { ConcordeVmService.stop(context) }
+        }
+    }
+
     private suspend fun stopInstanceLocked(vmId: String, force: Boolean) {
         val vm = vmDao.getById(vmId)
-        ConcordeNativeBridge.stopGuest(vmId, force)
+        val isWayondroid = activeWayondroidVms.remove(vmId) || (vm != null && isWayondroidVm(vm))
+        if (isWayondroid) {
+            closeWayondroidDisplay(vmId)
+            wayondroidLastFrames.remove(vmId)
+            wayondroidClient.request(if (force) "kill" else "stop", vmId, timeoutMs = 15_000L)
+        } else {
+            ConcordeNativeBridge.stopGuest(vmId, force)
+        }
 
         val startMs = bootTimestampsMs.remove(vmId) ?: vm?.bootTimestampMs?.takeIf { it > 0L }
         val addedSeconds = if (startMs != null) {
@@ -378,14 +613,7 @@ class ConcordeVmRepository(
         fluidCloud.dismiss(vmStatusAlertId(vmId))
         _liveTelemetry.update { current -> current - vmId }
 
-        val anyStillRunning = vmDao.getAll().any { it.state == STATE_RUNNING }
-        if (!anyStillRunning) {
-            synchronized(telemetryLock) {
-                telemetryJob?.cancel()
-                telemetryJob = null
-            }
-            runCatching { ConcordeVmService.stop(context) }
-        }
+        stopServiceIfIdle()
     }
 
     suspend fun setRootEnabled(
@@ -581,9 +809,152 @@ class ConcordeVmRepository(
     }
 
     fun cancelActiveOta() {
-        val job = activeOtaJob
-        job?.cancel()
+        activeOtaJob?.cancel()
     }
+
+    fun cancelActiveWaydroidInstall() {
+        activeWaydroidJob?.cancel()
+    }
+
+    suspend fun installWaydroidVariant(
+        variant: WaydroidImageVariant,
+        targetVmId: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val vm = resolveTargetVm(targetVmId)
+            ?: throw IllegalStateException("No VM instance available to install Android 13 into")
+        if (vm.state == STATE_RUNNING || vm.state == STATE_BOOTING) {
+            vmMutex(vm.id).withLock { stopInstanceLocked(vm.id, force = false) }
+        }
+        activeWaydroidJob = currentCoroutineContext()[Job]
+        val alertId = "waydroid-install-${vm.id}"
+        try {
+            _waydroidState.value = WaydroidInstallState.Installing(
+                label = variant.displayName,
+                stage = "Preparing Waydroid download…",
+                progress = 0.01f,
+            )
+            val versionLabel = waydroidInstaller.installVariant(
+                variant = variant,
+                vmDir = ensureVmDirectories(vm.id),
+                cacheDir = otaDir(),
+            ) { stage, progress ->
+                _waydroidState.value = WaydroidInstallState.Installing(
+                    label = variant.displayName,
+                    stage = stage,
+                    progress = progress,
+                )
+                fluidCloud.upsert(
+                    FluidCloudEvent(
+                        alertId = alertId,
+                        category = FluidAlertCategory.OTA_DOWNLOAD,
+                        title = variant.displayName,
+                        subtitle = stage,
+                        accentHex = "#1A73E8",
+                        progress = progress,
+                        active = true,
+                    ),
+                )
+            }
+            val rootfsPath = File(vmDir(vm.id), "rootless/rootfs").absolutePath
+            vmDao.updateRomInfo(vm.id, versionLabel, rootfsPath)
+            _waydroidState.value = WaydroidInstallState.Ready(versionLabel, vm.id)
+        } catch (ce: CancellationException) {
+            _waydroidState.value = WaydroidInstallState.Error("Waydroid download cancelled", retryVariant = variant)
+            throw ce
+        } catch (oom: OutOfMemoryError) {
+            _waydroidState.value = WaydroidInstallState.Error("Out of memory installing Waydroid image", retryVariant = variant)
+            throw oom
+        } catch (e: Exception) {
+            _waydroidState.value = WaydroidInstallState.Error(
+                reason = e.message ?: "Waydroid installation failed",
+                retryVariant = variant,
+            )
+        } finally {
+            fluidCloud.dismiss(alertId)
+            activeWaydroidJob = null
+        }
+    }
+
+    suspend fun importWaydroidVrom(
+        displayName: String,
+        inputStreamProvider: () -> InputStream,
+        targetVmId: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val vm = resolveTargetVm(targetVmId)
+            ?: throw IllegalStateException("No VM instance available to import .vrom into")
+        if (vm.state == STATE_RUNNING || vm.state == STATE_BOOTING) {
+            vmMutex(vm.id).withLock { stopInstanceLocked(vm.id, force = false) }
+        }
+        activeWaydroidJob = currentCoroutineContext()[Job]
+        try {
+            _waydroidState.value = WaydroidInstallState.Installing(
+                label = displayName,
+                stage = "Opening .vrom package…",
+                progress = 0.05f,
+            )
+            val versionLabel = waydroidInstaller.importVromStream(
+                inputStreamProvider = inputStreamProvider,
+                vmDir = ensureVmDirectories(vm.id),
+            ) { stage, progress ->
+                _waydroidState.value = WaydroidInstallState.Installing(
+                    label = displayName,
+                    stage = stage,
+                    progress = progress,
+                )
+            }
+            val rootfsPath = File(vmDir(vm.id), "rootless/rootfs").absolutePath
+            vmDao.updateRomInfo(vm.id, versionLabel, rootfsPath)
+            _waydroidState.value = WaydroidInstallState.Ready(versionLabel, vm.id)
+        } catch (ce: CancellationException) {
+            _waydroidState.value = WaydroidInstallState.Error(".vrom import cancelled")
+            throw ce
+        } catch (oom: OutOfMemoryError) {
+            _waydroidState.value = WaydroidInstallState.Error("Out of memory importing .vrom")
+            throw oom
+        } catch (e: Exception) {
+            _waydroidState.value = WaydroidInstallState.Error(e.message ?: ".vrom import failed")
+        } finally {
+            activeWaydroidJob = null
+        }
+    }
+
+    suspend fun fetchWayondroidDiagnostics(vmId: String): String = withContext(Dispatchers.IO) {
+        val reply = wayondroidClient.request("diag", vmId, timeoutMs = 10_000L)
+        if (reply.ok && reply.payload.isNotBlank()) {
+            return@withContext reply.payload
+        }
+        val logsDir = File(vmDir(vmId), "rootless/logs")
+        buildString {
+            appendLine("Engine: Wayondroid rootless (tawcroot + binderd)")
+            appendLine("Host API: Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
+            appendLine("Binaries packaged: ${wayondroidClient.isBinaryPackaged()}")
+            if (isWayondroidHostApi28Warning()) {
+                appendLine("Note: API 28 Zygote seccomp blocks raw memfd_create (Android 10+ / API 29+ recommended).")
+            }
+            appendLine("Helper diag: ${reply.payload.ifBlank { "helper not connected" }}")
+            if (logsDir.isDirectory) {
+                for (name in listOf("prepare.log", "init.log", "binderd.log", "vine_wl.log", "vine_pulse.log")) {
+                    val f = File(logsDir, name)
+                    if (f.isFile && f.length() > 0L) {
+                        val lines = runCatching { f.readLines(StandardCharsets.UTF_8) }.getOrDefault(emptyList())
+                        if (lines.isNotEmpty()) {
+                            appendLine("\n--- $name ---")
+                            lines.takeLast(35).forEach { appendLine(it) }
+                        }
+                    }
+                }
+            } else {
+                appendLine("\nNo rootless logs found yet under ${logsDir.absolutePath}")
+            }
+        }
+    }
+
+    private suspend fun resolveTargetVm(targetVmId: String?): VmInstanceEntity? =
+        if (!targetVmId.isNullOrBlank()) {
+            vmDao.getById(targetVmId)
+        } else {
+            vmDao.getAll().firstOrNull()
+        }
 
     suspend fun refreshOtaManifest(
         manifestUrl: String = DEFAULT_ROM_MANIFEST_URL,
@@ -880,12 +1251,160 @@ class ConcordeVmRepository(
         inputStreamProvider = { ByteArrayInputStream(bytes) },
     ).getOrThrow()
 
+    fun openWayondroidDisplay(vmId: String): Long {
+        wayondroidDisplayHandles[vmId]?.takeIf { it != 0L }?.let { return it }
+        val fbFile = File(wayondroidVinefbPath(vmId))
+        if (!fbFile.isFile || !WayondroidNativeBridge.isLoaded) return 0L
+        val created = WayondroidNativeBridge.openDisplayHandle(fbFile.absolutePath)
+        if (created == 0L) return 0L
+        val existing = wayondroidDisplayHandles.putIfAbsent(vmId, created)
+        return if (existing != null && existing != 0L) {
+            WayondroidNativeBridge.closeDisplayHandle(created)
+            existing
+        } else {
+            created
+        }
+    }
+
+    fun attachWayondroidSurface(vmId: String, surface: Surface, refreshHz: Int) {
+        val handle = openWayondroidDisplay(vmId)
+        if (handle == 0L) return
+        WayondroidNativeBridge.setFrameRate(handle, refreshHz.coerceIn(30, 120))
+        WayondroidNativeBridge.attachDisplaySurface(handle, surface)
+        WayondroidNativeBridge.startDisplay(handle)
+    }
+
+    fun detachWayondroidSurface(vmId: String) {
+        val handle = wayondroidDisplayHandles[vmId] ?: return
+        if (handle != 0L) {
+            WayondroidNativeBridge.detachDisplaySurface(handle)
+        }
+    }
+
+    fun closeWayondroidDisplay(vmId: String) {
+        val handle = wayondroidDisplayHandles.remove(vmId) ?: return
+        if (handle != 0L) {
+            WayondroidNativeBridge.stopDisplay(handle)
+            WayondroidNativeBridge.closeDisplayHandle(handle)
+        }
+    }
+
     fun attachGuestSurface(vmId: String, surface: Surface, width: Int, height: Int, dpi: Int) {
         ConcordeNativeBridge.attachSurface(vmId, surface, width, height, dpi)
     }
 
     fun detachGuestSurface(vmId: String) {
         ConcordeNativeBridge.detachSurface(vmId)
+    }
+
+    fun forwardMotionEvent(
+        vmId: String,
+        event: MotionEvent,
+        viewWidth: Int,
+        viewHeight: Int,
+        guestWidth: Int,
+        guestHeight: Int,
+    ) {
+        val actionMasked = event.actionMasked
+        if (activeWayondroidVms.contains(vmId)) {
+            val w = viewWidth.coerceAtLeast(1).toFloat()
+            val h = viewHeight.coerceAtLeast(1).toFloat()
+            val count = event.pointerCount.coerceIn(0, 10)
+            if (count == 0) return
+            val index = if (actionMasked == MotionEvent.ACTION_POINTER_DOWN ||
+                actionMasked == MotionEvent.ACTION_POINTER_UP
+            ) {
+                event.actionIndex.coerceIn(0, count - 1)
+            } else {
+                0
+            }
+            val line = buildString {
+                append("touch ")
+                append(actionMasked)
+                append(' ')
+                append(index)
+                append(' ')
+                append(count)
+                for (i in 0 until count) {
+                    val px = (event.getX(i) / w).coerceIn(0f, 1f)
+                    val py = (event.getY(i) / h).coerceIn(0f, 1f)
+                    append(' ')
+                    append(event.getPointerId(i))
+                    append(' ')
+                    append(String.format(Locale.US, "%.5f", px))
+                    append(' ')
+                    append(String.format(Locale.US, "%.5f", py))
+                }
+            }
+            wayondroidClient.sendFireAndForget(
+                "agent_send",
+                vmId,
+                line,
+                droppable = actionMasked == MotionEvent.ACTION_MOVE,
+            )
+            return
+        }
+
+        val eventTimeNs = event.eventTime * 1_000_000L
+        val scaleX = if (viewWidth > 0) guestWidth.toFloat() / viewWidth.toFloat() else 1f
+        val scaleY = if (viewHeight > 0) guestHeight.toFloat() / viewHeight.toFloat() else 1f
+        when (actionMasked) {
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_CANCEL,
+            -> {
+                for (i in 0 until event.pointerCount) {
+                    forwardTouch(
+                        vmId = vmId,
+                        action = actionMasked,
+                        pointerId = event.getPointerId(i),
+                        x = event.getX(i) * scaleX,
+                        y = event.getY(i) * scaleY,
+                        pressure = event.getPressure(i),
+                        eventTimeNs = eventTimeNs,
+                    )
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN,
+            MotionEvent.ACTION_POINTER_UP,
+            -> {
+                val idx = event.actionIndex
+                forwardTouch(
+                    vmId = vmId,
+                    action = actionMasked,
+                    pointerId = event.getPointerId(idx),
+                    x = event.getX(idx) * scaleX,
+                    y = event.getY(idx) * scaleY,
+                    pressure = event.getPressure(idx),
+                    eventTimeNs = eventTimeNs,
+                )
+            }
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP,
+            -> {
+                if (event.pointerCount > 0) {
+                    forwardTouch(
+                        vmId = vmId,
+                        action = actionMasked,
+                        pointerId = event.getPointerId(0),
+                        x = event.getX(0) * scaleX,
+                        y = event.getY(0) * scaleY,
+                        pressure = event.getPressure(0),
+                        eventTimeNs = eventTimeNs,
+                    )
+                }
+            }
+        }
+    }
+
+    fun sendGuestKeyTap(vmId: String, keyCode: Int) {
+        if (activeWayondroidVms.contains(vmId)) {
+            wayondroidClient.sendFireAndForget("agent_send", vmId, "key $keyCode 1")
+            wayondroidClient.sendFireAndForget("agent_send", vmId, "key $keyCode 0")
+        } else {
+            val now = System.nanoTime()
+            ConcordeNativeBridge.dispatchKeyEvent(vmId, KeyEvent.ACTION_DOWN, keyCode, 0, now)
+            ConcordeNativeBridge.dispatchKeyEvent(vmId, KeyEvent.ACTION_UP, keyCode, 0, now + 1_000_000L)
+        }
     }
 
     fun forwardTouch(
@@ -907,6 +1426,15 @@ class ConcordeVmRepository(
         metaState: Int,
         eventTimeNs: Long,
     ) {
+        if (activeWayondroidVms.contains(vmId)) {
+            val down = when (action) {
+                KeyEvent.ACTION_DOWN -> 1
+                KeyEvent.ACTION_UP -> 0
+                else -> return
+            }
+            wayondroidClient.sendFireAndForget("agent_send", vmId, "key $keyCode $down")
+            return
+        }
         ConcordeNativeBridge.dispatchKeyEvent(vmId, action, keyCode, metaState, eventTimeNs)
     }
 
@@ -930,14 +1458,40 @@ class ConcordeVmRepository(
             telemetryJob = scope.launch {
                 try {
                     while (isActive) {
-                        val runningVms = vmDao.getAll().filter { it.state == STATE_RUNNING }
-                        if (runningVms.isEmpty()) {
+                        val activeVms = vmDao.getAll().filter {
+                            it.state == STATE_RUNNING || (it.state == STATE_BOOTING && activeWayondroidVms.contains(it.id))
+                        }
+                        if (activeVms.isEmpty()) {
                             break
                         }
-                        val updatedMap = HashMap<String, TrinityTelemetryEvent>(runningVms.size)
-                        for (vm in runningVms) {
+                        val updatedMap = HashMap<String, TrinityTelemetryEvent>(activeVms.size)
+                        for (vm in activeVms) {
                             val mode = runCatching { TrinityMode.valueOf(vm.trinityMode) }
                                 .getOrDefault(TrinityMode.PERFORMANCE)
+                            if (activeWayondroidVms.contains(vm.id)) {
+                                val handle = wayondroidDisplayHandles[vm.id] ?: 0L
+                                val info = if (handle != 0L) WayondroidNativeBridge.getDisplayInfo(handle) else LongArray(6)
+                                val framesDrawn = info.getOrElse(5) { 0L }
+                                val nowMs = System.currentTimeMillis()
+                                val prev = wayondroidLastFrames.put(vm.id, framesDrawn to nowMs)
+                                val fps = if (prev != null && nowMs > prev.second && framesDrawn >= prev.first) {
+                                    (((framesDrawn - prev.first) * 1000L) / (nowMs - prev.second)).toInt().coerceIn(0, 240)
+                                } else {
+                                    0
+                                }
+                                updatedMap[vm.id] = TrinityTelemetryEvent(
+                                    vmId = vm.id,
+                                    cpuPercent = 0f,
+                                    allocatedRamMb = vm.allocatedRamMb,
+                                    usedRamMb = 0,
+                                    virtualRamMb = 0,
+                                    fps = fps,
+                                    frameTimeMs = if (fps > 0) 1000f / fps.toFloat() else 0f,
+                                    mode = mode,
+                                    thermalCelsius = 36.0f,
+                                )
+                                continue
+                            }
                             val raw = ConcordeNativeBridge.getTrinityMetricsJson(vm.id)
                             val nativeState = extractNativeState(raw)
                             when (nativeState) {

@@ -1,5 +1,7 @@
 package com.concorde.os.host.ui
 
+import android.os.Build
+import android.view.MotionEvent
 import android.view.Surface
 import androidx.compose.ui.graphics.Color
 import androidx.lifecycle.ViewModel
@@ -9,6 +11,8 @@ import com.concorde.os.design.theme.FluxClockFontStyle
 import com.concorde.os.host.data.OtaDownloadState
 import com.concorde.os.host.data.SnapshotEntity
 import com.concorde.os.host.data.VmInstanceEntity
+import com.concorde.os.host.data.WaydroidImageVariant
+import com.concorde.os.host.data.WaydroidInstallState
 import com.concorde.os.host.domain.ConcordeVmRepository
 import com.concorde.os.protocol.ConcordeControlMessage.FluidCloudEvent
 import com.concorde.os.protocol.ConcordeControlMessage.TrinityTelemetryEvent
@@ -93,6 +97,20 @@ class ConcordeHostViewModel(
             started = SharingStarted.WhileSubscribed(5_000L),
             initialValue = OtaDownloadState.Idle,
         )
+
+    val waydroidState: StateFlow<WaydroidInstallState> = repository.waydroidState
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = WaydroidInstallState.Idle,
+        )
+
+    val isApi28Host: Boolean
+        get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+
+    fun isWayondroidVm(vm: VmInstanceEntity): Boolean = repository.isWayondroidVm(vm)
+
+    fun isWayondroidEnginePackaged(): Boolean = repository.isWayondroidEnginePackaged()
 
     val fluidCloudState: StateFlow<FluidCloudSnapshot> = repository.fluidCloudState
         .stateIn(
@@ -314,9 +332,14 @@ class ConcordeHostViewModel(
 
     fun bootInstance(vmId: String, openViewport: Boolean = false) {
         launchAction {
+            val targetVm = instances.value.firstOrNull { it.id == vmId }
+            val isWayondroid = targetVm != null && repository.isWayondroidVm(targetVm)
             val result = repository.bootInstance(vmId)
             result.onSuccess {
-                showToast("ConcordeOS instance booting", isError = false)
+                showToast(
+                    if (isWayondroid) "Wayondroid Android 13 container booting…" else "ConcordeOS instance booting",
+                    isError = false,
+                )
                 if (openViewport) {
                     _uiState.update { it.copy(selectedVmId = vmId, activeTab = HostTab.VIEWPORT) }
                 }
@@ -449,7 +472,48 @@ class ConcordeHostViewModel(
         showToast("OTA transfer cancelled", isError = false)
     }
 
+    fun installWaydroidVariant(variant: WaydroidImageVariant) {
+        val targetVmId = resolveActiveVm()?.id
+        launchAction {
+            repository.installWaydroidVariant(variant, targetVmId = targetVmId)
+            when (val st = repository.waydroidState.value) {
+                is WaydroidInstallState.Ready ->
+                    showToast("${st.version} ready — boot from Control Deck", isError = false)
+                is WaydroidInstallState.Error ->
+                    showToast(st.reason, isError = true)
+                else -> Unit
+            }
+        }
+    }
+
+    fun importWaydroidVrom(displayName: String, inputStreamProvider: () -> InputStream) {
+        val targetVmId = resolveActiveVm()?.id
+        launchAction {
+            repository.importWaydroidVrom(displayName, inputStreamProvider, targetVmId = targetVmId)
+            when (val st = repository.waydroidState.value) {
+                is WaydroidInstallState.Ready ->
+                    showToast("Imported ${st.version}", isError = false)
+                is WaydroidInstallState.Error ->
+                    showToast(st.reason, isError = true)
+                else -> Unit
+            }
+        }
+    }
+
+    fun cancelActiveWaydroidInstall() {
+        repository.cancelActiveWaydroidInstall()
+        showToast("Waydroid installation cancelled", isError = false)
+    }
+
+    suspend fun fetchWayondroidDiagnostics(vmId: String): String =
+        repository.fetchWayondroidDiagnostics(vmId)
+
     fun sideloadLocalArchive(displayName: String, inputStreamProvider: () -> InputStream) {
+        val lower = displayName.lowercase(Locale.US)
+        if (lower.endsWith(".vrom") || lower.endsWith(".zip")) {
+            importWaydroidVrom(displayName, inputStreamProvider)
+            return
+        }
         val targetVmId = resolveActiveVm()?.id
         launchAction {
             repository.sideloadLocalArchive(displayName, inputStreamProvider, targetVmId = targetVmId)
@@ -487,6 +551,36 @@ class ConcordeHostViewModel(
 
     fun detachGuestSurface(vmId: String) {
         repository.detachGuestSurface(vmId)
+    }
+
+    fun openWayondroidDisplay(vmId: String): Long =
+        repository.openWayondroidDisplay(vmId)
+
+    fun attachWayondroidSurface(vmId: String, surface: Surface, refreshHz: Int) {
+        repository.attachWayondroidSurface(vmId, surface, refreshHz)
+    }
+
+    fun detachWayondroidSurface(vmId: String) {
+        repository.detachWayondroidSurface(vmId)
+    }
+
+    fun closeWayondroidDisplay(vmId: String) {
+        repository.closeWayondroidDisplay(vmId)
+    }
+
+    fun forwardMotionEvent(
+        vmId: String,
+        event: MotionEvent,
+        viewWidth: Int,
+        viewHeight: Int,
+        guestWidth: Int,
+        guestHeight: Int,
+    ) {
+        repository.forwardMotionEvent(vmId, event, viewWidth, viewHeight, guestWidth, guestHeight)
+    }
+
+    fun sendGuestKeyTap(vmId: String, keyCode: Int) {
+        repository.sendGuestKeyTap(vmId, keyCode)
     }
 
     fun forwardTouch(

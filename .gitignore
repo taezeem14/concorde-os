@@ -8,6 +8,7 @@ local.properties
 # NDK / CMake native build directories
 .cxx/
 .externalNativeBuild/
+native-engine/src/main/jniLibs/
 
 # Gradle wrapper JAR (self-bootstrapped by gradlew / gradlew.bat)
 gradle/wrapper/gradle-wrapper.jar

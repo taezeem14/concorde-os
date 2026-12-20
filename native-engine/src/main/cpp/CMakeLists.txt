@@ -184,3 +184,26 @@ else()
     target_link_libraries(concorde_hwc PRIVATE Threads::Threads)
     target_link_libraries(concorde_engine PRIVATE Threads::Threads)
 endif()
+
+# ------------------------------------------------------------------------------
+# 4. Vendored Wayondroid Rootless Android 13+ Engine (GPL-3.0 / tawcroot MIT)
+#    Builds: libvine_runtime.so, libvine_helper.so, libvine_wl.so,
+#            libvine_lmkd.so, libvine_pulse.so, libvine_hal_service.so,
+#            libvine_gralloc.so, libvine_vold_shim.so
+# ------------------------------------------------------------------------------
+if(ANDROID AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/wayondroid/cpp/CMakeLists.txt")
+    add_subdirectory(
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../../../third_party/wayondroid/cpp"
+        "${CMAKE_CURRENT_BINARY_DIR}/wayondroid_build"
+    )
+    add_dependencies(concorde_engine
+        vine_runtime
+        vine_helper
+        vine_wl
+        vine_lmkd
+        vine_pulse
+        vine_hal_service
+        vine_gralloc
+        vine_vold_shim
+    )
+endif()

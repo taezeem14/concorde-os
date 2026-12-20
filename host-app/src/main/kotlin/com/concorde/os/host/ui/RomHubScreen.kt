@@ -71,6 +71,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.concorde.os.design.components.AutoDarkAppIcon
 import com.concorde.os.design.components.OxygenGroupedCard
 import com.concorde.os.design.components.OxygenHairlineDivider
@@ -85,6 +86,8 @@ import com.concorde.os.design.theme.OxygenTheme
 import com.concorde.os.design.theme.RedOneText
 import com.concorde.os.design.theme.oxygenSemanticText
 import com.concorde.os.host.data.OtaDownloadState
+import com.concorde.os.host.data.WaydroidImageVariant
+import com.concorde.os.host.data.WaydroidInstallState
 import com.concorde.os.protocol.RomReleaseEntry
 import java.io.IOException
 import kotlin.math.roundToInt
@@ -106,10 +109,25 @@ fun RomHubScreen(
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
+    val waydroidState by viewModel.waydroidState.collectAsStateWithLifecycle()
+    val enginePackaged = remember { viewModel.isWayondroidEnginePackaged() }
+    val api28Warning = remember { viewModel.isApi28Host }
     val topPadding = if (hasFluidPill) 64.dp else 14.dp
     val isTransferActive = otaState is OtaDownloadState.Downloading ||
         otaState is OtaDownloadState.VerifyingAndExtracting ||
         otaState is OtaDownloadState.CheckingManifest
+
+    val vromLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument(),
+    ) { uri: Uri? ->
+        if (uri != null) {
+            val displayName = queryDisplayName(context, uri) ?: "waydroid-image.vrom"
+            viewModel.importWaydroidVrom(displayName) {
+                context.contentResolver.openInputStream(uri)
+                    ?: throw IOException("Unable to open selected .vrom package")
+            }
+        }
+    }
 
     val sideloadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -339,6 +357,19 @@ fun RomHubScreen(
                 }
             }
 
+            // Rootless Wayondroid Android 13+ (LineageOS 20) Engine Card
+            item {
+                WaydroidAndroid13Card(
+                    state = waydroidState,
+                    enginePackaged = enginePackaged,
+                    api28Warning = api28Warning,
+                    onInstallVariant = viewModel::installWaydroidVariant,
+                    onCancel = viewModel::cancelActiveWaydroidInstall,
+                    onImportVrom = { vromLauncher.launch(arrayOf("*/*")) },
+                    modifier = Modifier.oxygenEntranceReveal(index = 2, replayKey = "rom_waydroid"),
+                )
+            }
+
             // Live OTA Download / Verification / Cancel / Retry / Sideload Action Card
             item {
                 OtaStatusActionCard(
@@ -349,10 +380,10 @@ fun RomHubScreen(
                     onDownloadRelease = { viewModel.startOtaDownloadAndInstall(it) },
                     onCancelTransfer = { viewModel.cancelActiveOta() },
                     onSideloadClick = {
-                        // Use "*/*" alone so Android 9 (API 28) DocumentsUI never grays out .tar.zst files.
+                        // Use "*/*" alone so Android 9 (API 28) DocumentsUI never grays out .tar.zst/.vrom files.
                         sideloadLauncher.launch(arrayOf("*/*"))
                     },
-                    modifier = Modifier.oxygenEntranceReveal(index = 2, replayKey = "rom_ota"),
+                    modifier = Modifier.oxygenEntranceReveal(index = 3, replayKey = "rom_ota"),
                 )
             }
 
@@ -532,6 +563,286 @@ fun RomHubScreen(
                         }
                         if (index < suiteApps.lastIndex) {
                             OxygenHairlineDivider(startIndent = 54.dp)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WaydroidAndroid13Card(
+    state: WaydroidInstallState,
+    enginePackaged: Boolean,
+    api28Warning: Boolean,
+    onInstallVariant: (WaydroidImageVariant) -> Unit,
+    onCancel: () -> Unit,
+    onImportVrom: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val isInstalling = state is WaydroidInstallState.Installing
+    val emeraldInk = oxygenSemanticText(OxygenTheme.colors.trinityEmerald, OxygenTheme.colors.isDark)
+    val amberInk = oxygenSemanticText(OxygenTheme.colors.warningAmber, OxygenTheme.colors.isDark)
+    val blueInk = oxygenSemanticText(OxygenTheme.colors.oxygenBlue, OxygenTheme.colors.isDark)
+    val redInk = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark)
+
+    OxygenGroupedCard(
+        sectionTitle = "Android 13+ Rootless Engine (Wayondroid)",
+        modifier = modifier,
+        verticalPadding = 16.dp,
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    RedOneText(
+                        text = "Waydroid · LineageOS 20",
+                        style = OxygenTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                        baseColor = OxygenTheme.colors.textPrimary,
+                    )
+                    Text(
+                        text = "tawcroot + binderd + vine_wl (GPL-3.0 / MIT)",
+                        style = OxygenTheme.typography.bodySmall,
+                        color = OxygenTheme.colors.textSecondary,
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                StatusPillBadge(
+                    text = if (enginePackaged) "Engine Ready" else "Unpackaged",
+                    accent = if (enginePackaged) emeraldInk else amberInk,
+                    icon = if (enginePackaged) Icons.Rounded.Verified else Icons.Rounded.WarningAmber,
+                )
+            }
+
+            // Honest device & upstream limitations notice
+            Surface(
+                shape = OxygenShapes.cardShape,
+                color = if (api28Warning) {
+                    OxygenTheme.colors.warningAmber.copy(alpha = if (OxygenTheme.colors.isDark) 0.14f else 0.10f)
+                } else {
+                    OxygenTheme.colors.oxygenBlue.copy(alpha = if (OxygenTheme.colors.isDark) 0.12f else 0.08f)
+                },
+            ) {
+                Row(
+                    modifier = Modifier.padding(12.dp),
+                    verticalAlignment = Alignment.Top,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Icon(
+                        imageVector = if (api28Warning) Icons.Rounded.WarningAmber else Icons.Rounded.SystemUpdate,
+                        contentDescription = null,
+                        tint = if (api28Warning) amberInk else blueInk,
+                        modifier = Modifier.size(16.dp).padding(top = 2.dp),
+                    )
+                    Text(
+                        text = buildString {
+                            if (api28Warning) {
+                                append("Android 9 (API 28) detected: Zygote seccomp blocks raw memfd_create inside tawcroot. Android 10+ (API 29+) with 6 GB+ RAM is recommended to boot Android 13. ")
+                            } else {
+                                append("Recommended: Android 10+ (API 29+) & 6 GB+ RAM. ")
+                            }
+                            append("Uses software rendering (vinefb). Future Android 14–17 .vrom images wait on upstream packed APEX support. Images download directly from ota.waydro.id.")
+                        },
+                        style = OxygenTheme.typography.bodySmall,
+                        color = OxygenTheme.colors.textPrimary,
+                    )
+                }
+            }
+
+            when (state) {
+                is WaydroidInstallState.Installing -> {
+                    val frac = state.progress?.coerceIn(0f, 1f)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Text(
+                                text = state.label,
+                                style = OxygenTheme.typography.titleSmall,
+                                color = OxygenTheme.colors.textPrimary,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            if (frac != null) {
+                                RedOneText(
+                                    text = "${(frac * 100f).roundToInt()}%",
+                                    style = OxygenTheme.typography.labelLarge,
+                                    baseColor = blueInk,
+                                )
+                            }
+                        }
+                        if (frac != null) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(7.dp)
+                                    .clip(CircleShape)
+                                    .background(OxygenTheme.colors.secondaryContainer),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(frac)
+                                        .fillMaxHeight()
+                                        .clip(CircleShape)
+                                        .background(OxygenTheme.colors.oxygenBlue),
+                                )
+                            }
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier.fillMaxWidth().height(7.dp).clip(CircleShape),
+                                color = OxygenTheme.colors.oxygenBlue,
+                                trackColor = OxygenTheme.colors.secondaryContainer,
+                            )
+                        }
+                        Text(
+                            text = state.stage,
+                            style = OxygenTheme.typography.bodySmall,
+                            color = OxygenTheme.colors.textSecondary,
+                        )
+                    }
+                }
+                is WaydroidInstallState.Ready -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.CheckCircle,
+                            contentDescription = null,
+                            tint = emeraldInk,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = "${state.version} installed — tap Boot on Control Deck to launch.",
+                            style = OxygenTheme.typography.bodySmall,
+                            color = emeraldInk,
+                        )
+                    }
+                }
+                is WaydroidInstallState.Error -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = redInk,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Text(
+                            text = state.reason,
+                            style = OxygenTheme.typography.bodySmall,
+                            color = redInk,
+                        )
+                    }
+                }
+                WaydroidInstallState.Idle -> Unit
+            }
+
+            if (isInstalling) {
+                Button(
+                    onClick = onCancel,
+                    modifier = Modifier.fillMaxWidth().height(44.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OxygenTheme.colors.secondaryContainer,
+                        contentColor = OxygenTheme.colors.textPrimary,
+                    ),
+                ) {
+                    Icon(imageVector = Icons.Rounded.Close, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(text = "Cancel Waydroid Download", style = OxygenTheme.typography.labelLarge)
+                }
+            } else {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    val vanillaInteraction = remember { MutableInteractionSource() }
+                    Button(
+                        onClick = { onInstallVariant(WaydroidImageVariant.LINEAGE20_VANILLA) },
+                        interactionSource = vanillaInteraction,
+                        enabled = enginePackaged,
+                        modifier = Modifier.height(44.dp).oxygenPressScale(vanillaInteraction, enabled = enginePackaged),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = OxygenTheme.colors.oxygenBlue,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Icon(imageVector = Icons.Rounded.CloudDownload, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "A13 Vanilla",
+                            style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                        )
+                    }
+
+                    val gappsInteraction = remember { MutableInteractionSource() }
+                    Button(
+                        onClick = { onInstallVariant(WaydroidImageVariant.LINEAGE20_GAPPS) },
+                        interactionSource = gappsInteraction,
+                        enabled = enginePackaged,
+                        modifier = Modifier.height(44.dp).oxygenPressScale(gappsInteraction, enabled = enginePackaged),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = OxygenTheme.colors.signatureRed,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Icon(imageVector = Icons.Rounded.Apps, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = "A13 Google Play",
+                            style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                            maxLines = 1,
+                        )
+                    }
+
+                    val vromInteraction = remember { MutableInteractionSource() }
+                    Surface(
+                        modifier = Modifier
+                            .height(44.dp)
+                            .oxygenPressScale(vromInteraction, pressedScale = 0.94f)
+                            .clip(CircleShape)
+                            .clickable(
+                                interactionSource = vromInteraction,
+                                indication = null,
+                                onClick = onImportVrom,
+                            ),
+                        color = OxygenTheme.colors.secondaryContainer,
+                        shape = CircleShape,
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.FolderOpen,
+                                contentDescription = "Import .vrom",
+                                tint = OxygenTheme.colors.textPrimary,
+                                modifier = Modifier.size(16.dp),
+                            )
+                            Text(
+                                text = "Import .vrom",
+                                style = OxygenTheme.typography.labelLarge,
+                                color = OxygenTheme.colors.textPrimary,
+                            )
                         }
                     }
                 }
