@@ -6,7 +6,7 @@
 # ==============================================================================
 set -euo pipefail
 
-DEFAULT_GSI_URL="${DEFAULT_GSI_URL:-https://github.com/TrebleDroid/treble_experimentations/releases/download/ci-20250215/system-td-arm64-ab-vanilla.img.xz}"
+DEFAULT_GSI_URL="${DEFAULT_GSI_URL:-https://github.com/TrebleDroid/treble_experimentations/releases/download/ci-20250415/system-td-arm64-ab-vanilla.img.xz}"
 
 usage() {
     cat <<'EOF'

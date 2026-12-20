@@ -33,6 +33,7 @@ jobs:
   build-rom:
     name: Build 5 OxygenOS 16 Suite APKs & Repack ARM64 GSI
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -145,7 +146,18 @@ jobs:
             ARGS+=(--full-build)
           fi
 
-          python3 rom-builder/build_gsi.py "${ARGS[@]}"
+          set -o pipefail
+          if ! python3 rom-builder/build_gsi.py "${ARGS[@]}" 2>&1 | tee /tmp/rom-build.log; then
+            python3 - <<'PY'
+          import pathlib, re
+          lines = pathlib.Path("/tmp/rom-build.log").read_text(errors="replace").splitlines()
+          hits = [ln.strip() for ln in lines if re.search(r"(ERROR:|Traceback|CalledProcessError|Permission denied|No space|404|failed)", ln, re.I)]
+          for ln in (hits[-10:] if hits else lines[-10:]):
+              safe = ln.replace("%", "%25").replace("\r", "").replace("\n", " ")[:280]
+              print(f"::error title=RomBuild::{safe}")
+          PY
+            exit 1
+          fi
           (cd dist/rom && sha256sum -c SHA256SUMS.txt)
           ls -lh dist/rom/
           cat dist/rom/rom-manifest.json

@@ -40,7 +40,7 @@ import make_bootanim  # noqa: E402
 
 DEFAULT_GSI_URL = (
     "https://github.com/TrebleDroid/treble_experimentations/"
-    "releases/download/ci-20250215/system-td-arm64-ab-vanilla.img.xz"
+    "releases/download/ci-20250415/system-td-arm64-ab-vanilla.img.xz"
 )
 ANDROID_NS = "{http://schemas.android.com/apk/res/android}"
 
@@ -685,6 +685,10 @@ def run_linux_full_build(
         ]
         if args.sud_binary:
             root_cmd.extend(["--sud-binary", str(Path(args.sud_binary).resolve())])
+        if hasattr(os, "geteuid") and os.geteuid() != 0 and not os.access(mount_dir, os.W_OK):
+            sudo_bin = shutil.which("sudo")
+            if sudo_bin:
+                root_cmd = [sudo_bin, "-n", *root_cmd]
         log("Running inject_root.sh ...")
         subprocess.run(root_cmd, check=True)
 
@@ -905,7 +909,7 @@ def main(argv: list[str] | None = None) -> int:
                 compiled_rro_apk=compiled_rro,
                 tar_path=raw_tar_path,
             )
-            zstd_level = 19
+            zstd_level = 9
 
         compressor_used = compress_tar_to_zst(raw_tar_path, artifact_path, level=zstd_level)
 
