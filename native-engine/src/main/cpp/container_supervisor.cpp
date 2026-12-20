@@ -119,7 +119,20 @@ bool ContainerSupervisor::validateAndPrepareRootfs(const std::string& rootfsDir)
         return false;
     }
 
-    // Prepare required isolated container mountpoint hierarchy inside writable rootfs
+    // Require at least one real guest rootfs marker BEFORE creating mountpoint stubs.
+    struct stat markerSt{};
+    const bool hasBuildProp =
+        ::stat((rootfsDir + "/system/build.prop").c_str(), &markerSt) == 0 && S_ISREG(markerSt.st_mode);
+    const bool hasGuestSh =
+        ::stat((rootfsDir + "/system/bin/sh").c_str(), &markerSt) == 0 &&
+        (S_ISREG(markerSt.st_mode) || S_ISLNK(markerSt.st_mode));
+    const bool hasInitRc =
+        (::stat((rootfsDir + "/system/etc/init/init.concorde.rc").c_str(), &markerSt) == 0 && S_ISREG(markerSt.st_mode)) ||
+        (::stat((rootfsDir + "/init.concorde.rc").c_str(), &markerSt) == 0 && S_ISREG(markerSt.st_mode));
+    if (!hasBuildProp && !hasGuestSh && !hasInitRc) {
+        return false;
+    }
+
     static constexpr std::array<const char*, 7> kMountDirs = {
         "/system",
         "/data",
@@ -132,9 +145,7 @@ bool ContainerSupervisor::validateAndPrepareRootfs(const std::string& rootfsDir)
     for (const char* sub : kMountDirs) {
         (void)ensureDirExists(rootfsDir + sub, 0755);
     }
-
-    struct stat sysSt{};
-    return ::stat((rootfsDir + "/system").c_str(), &sysSt) == 0 && S_ISDIR(sysSt.st_mode);
+    return true;
 }
 
 std::shared_ptr<VmRuntimeContext> ContainerSupervisor::findContext(const std::string& vmId) const {
@@ -143,7 +154,8 @@ std::shared_ptr<VmRuntimeContext> ContainerSupervisor::findContext(const std::st
     return (it != vms_.end()) ? it->second : nullptr;
 }
 
-void ContainerSupervisor::refreshChildLivenessLocked(VmRuntimeContext& ctx) noexcept {
+void ContainerSupervisor::refreshChildLivenessLocked(VmRuntimeContext& ctx, bool& outExited) noexcept {
+    outExited = false;
     if (ctx.guestPid <= 0) {
         return;
     }
@@ -162,9 +174,7 @@ void ContainerSupervisor::refreshChildLivenessLocked(VmRuntimeContext& ctx) noex
         ctx.guestPid = -1;
         ctx.cpuSample = CpuSampleState{};
         ctx.state = cleanStop ? VmLifecycleState::Stopped : VmLifecycleState::Crashed;
-        if (ctx.compositor) {
-            ctx.compositor->resetGuestFramebuffer();
-        }
+        outExited = true;
     }
 }
 
@@ -201,15 +211,27 @@ EngineStatus ContainerSupervisor::initContainer(
         return EngineStatus::SocketBindFailed;
     }
 
-    // Cleanly tear down previous VM instance context if re-initializing
-    if (auto existing = findContext(vmId)) {
-        (void)stopGuest(vmId, true);
-        std::lock_guard<std::mutex> ctxLock(existing->stateMutex);
-        if (existing->ipcBridge) {
-            existing->ipcBridge->stop();
+    // Serialize initContainer() so concurrent calls for the same vmId cannot race on sockets.
+    std::lock_guard<std::mutex> initLock(initMutex_);
+
+    // Cleanly tear down previous VM instance context OUTSIDE ctx->stateMutex to prevent AB-BA deadlock
+    // with ipcBridge's ioThread_ ctrlHandler_ locking locked->stateMutex.
+    std::shared_ptr<VmRuntimeContext> previousCtx;
+    {
+        std::unique_lock<std::shared_mutex> regLock(registryMutex_);
+        auto it = vms_.find(vmId);
+        if (it != vms_.end()) {
+            previousCtx = it->second;
+            vms_.erase(it);
         }
-        if (existing->compositor) {
-            existing->compositor->shutdown();
+    }
+    if (previousCtx) {
+        (void)stopGuestContext(previousCtx, true);
+        if (previousCtx->ipcBridge) {
+            previousCtx->ipcBridge->stop();
+        }
+        if (previousCtx->compositor) {
+            previousCtx->compositor->shutdown();
         }
     }
 
@@ -282,12 +304,18 @@ EngineStatus ContainerSupervisor::startGuest(
         return EngineStatus::NotFound;
     }
 
-    std::lock_guard<std::mutex> lock(ctx->stateMutex);
-    refreshChildLivenessLocked(*ctx);
-
-    if (ctx->guestPid > 0 &&
-        (ctx->state == VmLifecycleState::Running || ctx->state == VmLifecycleState::Booting)) {
-        return EngineStatus::AlreadyRunning;
+    std::lock_guard<std::mutex> procLock(ctx->processLifecycleMutex);
+    {
+        bool exited = false;
+        std::lock_guard<std::mutex> lock(ctx->stateMutex);
+        refreshChildLivenessLocked(*ctx, exited);
+        if (exited && ctx->compositor) {
+            ctx->compositor->resetGuestFramebuffer();
+        }
+        if (ctx->guestPid > 0 &&
+            (ctx->state == VmLifecycleState::Running || ctx->state == VmLifecycleState::Booting)) {
+            return EngineStatus::AlreadyRunning;
+        }
     }
 
     if (::access(ctx->bootstrapBinPath.c_str(), X_OK) != 0) {
@@ -403,7 +431,13 @@ EngineStatus ContainerSupervisor::startGuest(
             }
         }
 
-        const int logFd = ::open(logPathCStr, O_WRONLY | O_CREAT | O_APPEND, 0600);
+        // Truncate guest console log if it exceeds 2 MiB to prevent unbounded disk growth
+        struct stat logSt{};
+        int logOpenFlags = O_WRONLY | O_CREAT | O_APPEND;
+        if (::stat(logPathCStr, &logSt) == 0 && logSt.st_size > (2 * 1024 * 1024)) {
+            logOpenFlags = O_WRONLY | O_CREAT | O_TRUNC;
+        }
+        const int logFd = ::open(logPathCStr, logOpenFlags, 0600);
         if (logFd >= 0) {
             (void)::dup2(logFd, STDOUT_FILENO);
             (void)::dup2(logFd, STDERR_FILENO);
@@ -412,18 +446,37 @@ EngineStatus ContainerSupervisor::startGuest(
             }
         }
 
-        if (shmFd >= 0) {
-            const int oldFlags = ::fcntl(shmFd, F_GETFD, 0);
+        // Relocate execErrPipe[1] and shmFd away from 0/1/2 if ever collided
+        int safeExecPipe = execErrPipe[1];
+        if (safeExecPipe >= 0 && safeExecPipe <= STDERR_FILENO) {
+            const int moved = ::fcntl(safeExecPipe, F_DUPFD_CLOEXEC, 3);
+            if (moved >= 3) {
+                safeExecPipe = moved;
+            }
+        }
+        int safeShmFd = shmFd;
+        if (safeShmFd >= 0 && safeShmFd <= STDERR_FILENO) {
+            const int moved = ::fcntl(safeShmFd, F_DUPFD, 3);
+            if (moved >= 3) {
+                safeShmFd = moved;
+            }
+        }
+        if (safeShmFd >= 0) {
+            const int oldFlags = ::fcntl(safeShmFd, F_GETFD, 0);
             if (oldFlags >= 0) {
-                (void)::fcntl(shmFd, F_SETFD, oldFlags & ~FD_CLOEXEC);
+                (void)::fcntl(safeShmFd, F_SETFD, oldFlags & ~FD_CLOEXEC);
             }
         }
 
-        // Scrub inherited JVM/host descriptors above STDERR except execErrPipe[1] & shmFd
-        const long openMax = ::sysconf(_SC_OPEN_MAX);
-        const int maxFd = (openMax > 0 && openMax < 4096) ? static_cast<int>(openMax) : 1024;
+        // Scrub inherited JVM/host descriptors above STDERR except safeExecPipe & safeShmFd
+        long openMax = ::sysconf(_SC_OPEN_MAX);
+        struct rlimit fdLim{};
+        if (::getrlimit(RLIMIT_NOFILE, &fdLim) == 0 && fdLim.rlim_cur > 0) {
+            openMax = static_cast<long>(std::min<rlim_t>(fdLim.rlim_cur, 16384u));
+        }
+        const int maxFd = (openMax > 3) ? static_cast<int>(openMax) : 4096;
         for (int fd = 3; fd < maxFd; ++fd) {
-            if (fd != execErrPipe[1] && fd != shmFd) {
+            if (fd != safeExecPipe && fd != safeShmFd) {
                 ::close(fd);
             }
         }
@@ -431,32 +484,59 @@ EngineStatus ContainerSupervisor::startGuest(
         ::execve(bootstrapCStr, argv.data(), envp.data());
 
         const int execErrno = errno;
-        const ssize_t ignored = ::write(execErrPipe[1], &execErrno, sizeof(execErrno));
+        const ssize_t ignored = ::write(safeExecPipe, &execErrno, sizeof(execErrno));
         (void)ignored;
         ::_exit(127);
     }
 
     ::close(execErrPipe[1]);
     int childExecErrno = 0;
-    const ssize_t errBytes = ::read(execErrPipe[0], &childExecErrno, sizeof(childExecErrno));
+    size_t errGot = 0;
+    while (errGot < sizeof(childExecErrno)) {
+        const ssize_t n = ::read(
+            execErrPipe[0],
+            reinterpret_cast<uint8_t*>(&childExecErrno) + errGot,
+            sizeof(childExecErrno) - errGot
+        );
+        if (n > 0) {
+            errGot += static_cast<size_t>(n);
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            break;
+        }
+    }
     ::close(execErrPipe[0]);
 
-    if (errBytes > 0) {
+    if (errGot > 0) {
         int wstatus = 0;
-        (void)::waitpid(pid, &wstatus, 0);
-        ctx->guestPid = -1;
-        ctx->state = VmLifecycleState::Crashed;
+        while (::waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+        {
+            std::lock_guard<std::mutex> lock(ctx->stateMutex);
+            ctx->guestPid = -1;
+            ctx->state = VmLifecycleState::Crashed;
+        }
+        if (ctx->compositor) {
+            ctx->compositor->setSplashActive(false);
+        }
         CONCORDE_LOGE("execve(%s) failed inside child: errno=%d", bootstrapCStr, childExecErrno);
         return EngineStatus::ProcessSpawnFailed;
     }
 
-    ctx->guestPid = pid;
-    ctx->bootTimestamp = std::chrono::steady_clock::now();
-    ctx->cpuSample = CpuSampleState{};
-    ctx->state = VmLifecycleState::Running;
+    {
+        std::lock_guard<std::mutex> lock(ctx->stateMutex);
+        ctx->guestPid = pid;
+        ctx->bootTimestamp = std::chrono::steady_clock::now();
+        ctx->cpuSample = CpuSampleState{};
+        // Stay Booting until guest sends guest.boot_completed (caller polls state).
+        ctx->state = VmLifecycleState::Booting;
+    }
+    if (ctx->compositor) {
+        ctx->compositor->setSplashActive(true);
+    }
 
     CONCORDE_LOGI(
-        "Guest VM %s started (pid=%d, init=%s)",
+        "Guest VM %s spawned (pid=%d, init=%s)",
         vmId.c_str(),
         static_cast<int>(pid),
         effectiveInit.c_str()
@@ -469,29 +549,48 @@ EngineStatus ContainerSupervisor::stopGuest(const std::string& vmId, bool forceK
     if (!ctx) {
         return EngineStatus::NotFound;
     }
+    return stopGuestContext(ctx, forceKill);
+}
 
-    std::lock_guard<std::mutex> lock(ctx->stateMutex);
-    refreshChildLivenessLocked(*ctx);
+EngineStatus ContainerSupervisor::stopGuestContext(
+    const std::shared_ptr<VmRuntimeContext>& ctx,
+    bool forceKill
+) {
+    if (!ctx) {
+        return EngineStatus::NotFound;
+    }
 
-    if (ctx->guestPid <= 0) {
-        ctx->state = VmLifecycleState::Stopped;
+    std::lock_guard<std::mutex> procLock(ctx->processLifecycleMutex);
+    pid_t pid = -1;
+    {
+        bool exited = false;
+        std::lock_guard<std::mutex> lock(ctx->stateMutex);
+        refreshChildLivenessLocked(*ctx, exited);
+        if (ctx->guestPid <= 0) {
+            ctx->state = VmLifecycleState::Stopped;
+            pid = -1;
+        } else {
+            pid = ctx->guestPid;
+            ctx->state = VmLifecycleState::Stopping;
+        }
+    }
+
+    if (pid <= 0) {
         if (ctx->compositor) {
+            ctx->compositor->setSplashActive(false);
             ctx->compositor->resetGuestFramebuffer();
         }
         return EngineStatus::Ok;
     }
 
-    const pid_t pid = ctx->guestPid;
-    ctx->state = VmLifecycleState::Stopping;
     bool reaped = false;
     int wstatus = 0;
 
+    // Sleep/wait OUTSIDE ctx->stateMutex so telemetry reads never stall for 1.2s+!
     if (!forceKill) {
-        // Send graceful SIGTERM to entire isolated guest process group (-pid)
         if (::kill(-pid, SIGTERM) != 0) {
             (void)::kill(pid, SIGTERM);
         }
-
         constexpr int kPollIterations = 48; // 48 * 25ms = 1200ms graceful drain window
         for (int i = 0; i < kPollIterations; ++i) {
             const pid_t wr = ::waitpid(pid, &wstatus, WNOHANG);
@@ -507,21 +606,34 @@ EngineStatus ContainerSupervisor::stopGuest(const std::string& vmId, bool forceK
         if (::kill(-pid, SIGKILL) != 0) {
             (void)::kill(pid, SIGKILL);
         }
-        while (::waitpid(pid, &wstatus, 0) < 0 && errno == EINTR) {}
+        // Bounded waitpid after SIGKILL so D-state kernel hangs cannot wedge the app forever
+        for (int i = 0; i < 40; ++i) {
+            const pid_t wr = ::waitpid(pid, &wstatus, WNOHANG);
+            if (wr == pid || (wr < 0 && errno == ECHILD)) {
+                reaped = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
     }
 
-    ctx->guestPid = -1;
-    ctx->cpuSample = CpuSampleState{};
-    ctx->state = VmLifecycleState::Stopped;
+    {
+        std::lock_guard<std::mutex> lock(ctx->stateMutex);
+        ctx->guestPid = -1;
+        ctx->cpuSample = CpuSampleState{};
+        ctx->state = VmLifecycleState::Stopped;
+    }
     if (ctx->compositor) {
+        ctx->compositor->setSplashActive(false);
         ctx->compositor->resetGuestFramebuffer();
     }
 
     CONCORDE_LOGI(
-        "Guest VM %s stopped (pid=%d, forced=%d)",
-        vmId.c_str(),
+        "Guest VM %s stopped (pid=%d, forced=%d, reaped=%d)",
+        ctx->vmId.c_str(),
         static_cast<int>(pid),
-        forceKill ? 1 : 0
+        forceKill ? 1 : 0,
+        reaped ? 1 : 0
     );
     return EngineStatus::Ok;
 }
@@ -708,9 +820,14 @@ uint32_t ContainerSupervisor::sampleProcRssMb(pid_t pid) noexcept {
     }
     buf[n] = '\0';
 
-    const char* rssTag = std::strstr(buf, "VmRSS:");
+    const char* rssTag = (std::strncmp(buf, "VmRSS:", 6) == 0)
+        ? buf
+        : std::strstr(buf, "\nVmRSS:");
     if (rssTag == nullptr) {
         return 0u;
+    }
+    if (*rssTag == '\n') {
+        ++rssTag;
     }
     rssTag += 6;
     while (*rssTag == ' ' || *rssTag == '\t') {
@@ -761,9 +878,10 @@ std::string ContainerSupervisor::getTrinityMetricsJson(const std::string& vmId) 
     }
 
     TrinityMetricsSnapshot snap{};
+    bool childExited = false;
     {
         std::lock_guard<std::mutex> lock(ctx->stateMutex);
-        refreshChildLivenessLocked(*ctx);
+        refreshChildLivenessLocked(*ctx, childExited);
 
         snap.allocatedRamMb = ctx->ramLimitMb;
         snap.guestPid = static_cast<int32_t>(ctx->guestPid);
@@ -780,6 +898,11 @@ std::string ContainerSupervisor::getTrinityMetricsJson(const std::string& vmId) 
         }
     }
 
+    if (childExited && ctx->compositor) {
+        ctx->compositor->setSplashActive(false);
+        ctx->compositor->resetGuestFramebuffer();
+    }
+
     if (ctx->compositor) {
         snap.fps = ctx->compositor->currentFps();
         snap.frameTimeMs = ctx->compositor->currentFrameTimeMs();
@@ -792,25 +915,21 @@ std::string ContainerSupervisor::getTrinityMetricsJson(const std::string& vmId) 
 }
 
 void ContainerSupervisor::shutdownAll() noexcept {
-    std::vector<std::string> ids;
+    std::vector<std::shared_ptr<VmRuntimeContext>> contexts;
     {
-        std::shared_lock<std::shared_mutex> regLock(registryMutex_);
-        ids.reserve(vms_.size());
-        for (const auto& [id, _] : vms_) {
-            ids.push_back(id);
+        std::unique_lock<std::shared_mutex> regLock(registryMutex_);
+        contexts.reserve(vms_.size());
+        for (auto& [_, ctx] : vms_) {
+            if (ctx) {
+                contexts.push_back(std::move(ctx));
+            }
         }
+        vms_.clear();
     }
 
-    for (const std::string& id : ids) {
-        (void)stopGuest(id, true);
-    }
-
-    std::unique_lock<std::shared_mutex> regLock(registryMutex_);
-    for (auto& [_, ctx] : vms_) {
-        if (!ctx) {
-            continue;
-        }
-        std::lock_guard<std::mutex> ctxLock(ctx->stateMutex);
+    // Stop child processes, IPC bridge, and compositor OUTSIDE any stateMutex to avoid AB-BA deadlocks.
+    for (const auto& ctx : contexts) {
+        (void)stopGuestContext(ctx, true);
         if (ctx->ipcBridge) {
             ctx->ipcBridge->stop();
         }
@@ -818,7 +937,6 @@ void ContainerSupervisor::shutdownAll() noexcept {
             ctx->compositor->shutdown();
         }
     }
-    vms_.clear();
 }
 
 } // namespace concorde::engine

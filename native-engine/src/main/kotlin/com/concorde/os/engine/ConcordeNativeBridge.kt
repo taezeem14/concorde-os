@@ -40,6 +40,18 @@ object ConcordeNativeBridge {
         false
     }
 
+    /**
+     * `true` only on host JVM unit tests / Compose previews (where Android runtime isn't present).
+     * On real Android hardware where `libconcorde_engine.so` fails to load (e.g. unsupported 32-bit
+     * `armeabi-v7a`), bridge calls return explicit error codes instead of pretending a fake VM runs.
+     */
+    val isSimulatedFallbackAllowed: Boolean = try {
+        val vmName = System.getProperty("java.vm.name").orEmpty()
+        !vmName.contains("Dalvik", ignoreCase = true)
+    } catch (_: Throwable) {
+        false
+    }
+
     private data class SimulatedVmRuntime(
         val vmId: String,
         val rootfsDir: String,
@@ -70,6 +82,9 @@ object ConcordeNativeBridge {
         if (isNativeLoaded) {
             return nativeInitContainer(vmId, rootfsDir, nativeLibDir, socketDir, ramLimitMb)
         }
+        if (!isSimulatedFallbackAllowed) {
+            return STATUS_SHIM_MISSING
+        }
         if (vmId.isBlank() ||
             ramLimitMb !in 128..65536 ||
             hasUnsafePath(rootfsDir) ||
@@ -97,6 +112,9 @@ object ConcordeNativeBridge {
         if (isNativeLoaded) {
             return nativeStartGuest(vmId, initPath, envVars)
         }
+        if (!isSimulatedFallbackAllowed) {
+            return STATUS_SHIM_MISSING
+        }
         val vm = simulatedRegistry[vmId] ?: return STATUS_NOT_FOUND
         if (vm.state == "RUNNING") {
             return STATUS_ALREADY_RUNNING
@@ -114,6 +132,9 @@ object ConcordeNativeBridge {
     ): Int {
         if (isNativeLoaded) {
             return nativeStopGuest(vmId, forceKill)
+        }
+        if (!isSimulatedFallbackAllowed) {
+            return STATUS_SHIM_MISSING
         }
         val vm = simulatedRegistry[vmId] ?: return STATUS_NOT_FOUND
         vm.state = "STOPPED"
@@ -134,6 +155,9 @@ object ConcordeNativeBridge {
         if (isNativeLoaded) {
             return nativeAttachSurface(vmId, surface, width, height, dpi)
         }
+        if (!isSimulatedFallbackAllowed) {
+            return STATUS_SHIM_MISSING
+        }
         val vm = simulatedRegistry[vmId] ?: return STATUS_NOT_FOUND
         vm.surfaceAttached = true
         vm.surfaceWidth = width
@@ -146,6 +170,9 @@ object ConcordeNativeBridge {
     fun detachSurface(vmId: String): Int {
         if (isNativeLoaded) {
             return nativeDetachSurface(vmId)
+        }
+        if (!isSimulatedFallbackAllowed) {
+            return STATUS_SHIM_MISSING
         }
         val vm = simulatedRegistry[vmId] ?: return STATUS_NOT_FOUND
         vm.surfaceAttached = false
@@ -164,6 +191,9 @@ object ConcordeNativeBridge {
         if (isNativeLoaded) {
             return nativeDispatchTouchEvent(vmId, action, pointerId, x, y, pressure, eventTimeNs)
         }
+        if (!isSimulatedFallbackAllowed) {
+            return STATUS_SHIM_MISSING
+        }
         val vm = simulatedRegistry[vmId] ?: return STATUS_NOT_FOUND
         vm.touchCounter.incrementAndGet()
         return STATUS_OK
@@ -179,6 +209,9 @@ object ConcordeNativeBridge {
         if (isNativeLoaded) {
             return nativeDispatchKeyEvent(vmId, action, keyCode, metaState, eventTimeNs)
         }
+        if (!isSimulatedFallbackAllowed) {
+            return STATUS_SHIM_MISSING
+        }
         val vm = simulatedRegistry[vmId] ?: return STATUS_NOT_FOUND
         vm.keyCounter.incrementAndGet()
         return STATUS_OK
@@ -190,6 +223,9 @@ object ConcordeNativeBridge {
     ): String {
         if (isNativeLoaded) {
             return nativeSendControlMessage(vmId, jsonPayload)
+        }
+        if (!isSimulatedFallbackAllowed) {
+            return """{"jsonrpc":"2.0","id":null,"error":{"code":-32005,"message":"Native engine libconcorde_engine.so unavailable on this ABI"}}"""
         }
         if (jsonPayload.isBlank()) {
             return """{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid JSON-RPC frame size"}}"""
@@ -209,6 +245,13 @@ object ConcordeNativeBridge {
     fun getTrinityMetricsJson(vmId: String): String {
         if (isNativeLoaded) {
             return nativeGetTrinityMetrics(vmId)
+        }
+        if (!isSimulatedFallbackAllowed) {
+            return String.format(
+                Locale.US,
+                """{"vmId":"%s","state":"ERROR","cpuPercent":0.00,"usedRamMb":0,"allocatedRamMb":0,"fps":0.00,"frameTimeMs":0.00,"thermalCelsius":36.0,"uptimeMs":0,"renderedFrames":0,"guestPid":-1,"guestFramebufferAttached":false}""",
+                escapeJson(vmId)
+            )
         }
         val vm = simulatedRegistry[vmId]
         if (vm == null) {

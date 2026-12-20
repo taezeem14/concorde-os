@@ -23,8 +23,10 @@ namespace concorde::engine {
 
 namespace {
 
-constexpr size_t kMaxClientTxBufferBytes = 512u * 1024u; // 512 KiB backpressure cap per client
+constexpr size_t kMaxClientTxBufferBytes = kMaxControlFrameBytes + 1024u; // >= max 4 MiB control frame
 constexpr size_t kMaxCachedReplies = 64u;
+constexpr size_t kMaxClientsPerChannel = 16u;
+constexpr size_t kMaxReadBytesPerTurn = 64u * 1024u; // Prevent single-client epoll starvation
 
 void encodeUint32Be(uint32_t value, uint8_t out[4]) noexcept {
     out[0] = static_cast<uint8_t>((value >> 24u) & 0xFFu);
@@ -68,82 +70,159 @@ std::string jsonEscape(std::string_view raw) {
     return out;
 }
 
-std::string extractJsonStringField(std::string_view json, std::string_view key) {
+// Structural JSON top-level key lookup (ignores keys embedded inside string values).
+std::string extractJsonValueRaw(std::string_view json, std::string_view key, bool unquoteString) {
     if (json.empty() || key.empty()) {
         return {};
     }
+    int depth = 0;
+    bool inString = false;
+    bool escaped = false;
+    size_t i = 0;
 
-    std::string quotedKey;
-    quotedKey.reserve(key.size() + 2u);
-    quotedKey.push_back('"');
-    quotedKey.append(key);
-    quotedKey.push_back('"');
-
-    size_t searchPos = 0;
-    while (searchPos < json.size()) {
-        const size_t keyPos = json.find(quotedKey, searchPos);
-        if (keyPos == std::string_view::npos) {
-            return {};
-        }
-
-        size_t cursor = keyPos + quotedKey.size();
-        while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor])) != 0) {
-            ++cursor;
-        }
-        if (cursor >= json.size() || json[cursor] != ':') {
-            searchPos = keyPos + quotedKey.size();
+    while (i < json.size()) {
+        const char c = json[i];
+        if (inString) {
+            if (escaped) {
+                escaped = false;
+            } else if (c == '\\') {
+                escaped = true;
+            } else if (c == '"') {
+                inString = false;
+            }
+            ++i;
             continue;
         }
 
-        ++cursor;
-        while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor])) != 0) {
-            ++cursor;
+        if (c == '{' || c == '[') {
+            ++depth;
+            ++i;
+            continue;
         }
-        if (cursor >= json.size()) {
-            return {};
+        if (c == '}' || c == ']') {
+            --depth;
+            ++i;
+            continue;
         }
-
-        if (json[cursor] == '"') {
-            ++cursor;
-            std::string value;
-            while (cursor < json.size()) {
-                const char c = json[cursor++];
-                if (c == '\\' && cursor < json.size()) {
-                    const char esc = json[cursor++];
-                    switch (esc) {
-                        case '"':  value.push_back('"');  break;
-                        case '\\': value.push_back('\\'); break;
-                        case '/':  value.push_back('/');  break;
-                        case 'n':  value.push_back('\n'); break;
-                        case 'r':  value.push_back('\r'); break;
-                        case 't':  value.push_back('\t'); break;
-                        default:   value.push_back(esc);  break;
-                    }
-                } else if (c == '"') {
-                    return value;
-                } else {
-                    value.push_back(c);
+        if (c == '"' && depth == 1) {
+            const size_t keyStart = i + 1u;
+            size_t j = keyStart;
+            bool keyEsc = false;
+            while (j < json.size()) {
+                if (keyEsc) {
+                    keyEsc = false;
+                } else if (json[j] == '\\') {
+                    keyEsc = true;
+                } else if (json[j] == '"') {
+                    break;
                 }
+                ++j;
             }
-            return {};
-        }
-
-        // Unquoted JSON scalar (numeric / boolean ID)
-        const size_t start = cursor;
-        while (cursor < json.size()) {
-            const char c = json[cursor];
-            if (c == ',' || c == '}' || c == ']' || std::isspace(static_cast<unsigned char>(c)) != 0) {
-                break;
+            if (j >= json.size()) {
+                return {};
             }
-            ++cursor;
+            const std::string_view parsedKey = json.substr(keyStart, j - keyStart);
+            size_t cursor = j + 1u;
+            while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor])) != 0) {
+                ++cursor;
+            }
+            if (cursor < json.size() && json[cursor] == ':' && parsedKey == key) {
+                ++cursor;
+                while (cursor < json.size() && std::isspace(static_cast<unsigned char>(json[cursor])) != 0) {
+                    ++cursor;
+                }
+                if (cursor >= json.size()) {
+                    return {};
+                }
+                if (json[cursor] == '"') {
+                    ++cursor;
+                    if (!unquoteString) {
+                        const size_t rawStart = cursor - 1u;
+                        bool vEsc = false;
+                        while (cursor < json.size()) {
+                            if (vEsc) vEsc = false;
+                            else if (json[cursor] == '\\') vEsc = true;
+                            else if (json[cursor] == '"') { ++cursor; break; }
+                            ++cursor;
+                        }
+                        return std::string(json.substr(rawStart, cursor - rawStart));
+                    }
+                    std::string value;
+                    while (cursor < json.size()) {
+                        const char vc = json[cursor++];
+                        if (vc == '\\' && cursor < json.size()) {
+                            const char esc = json[cursor++];
+                            switch (esc) {
+                                case '"':  value.push_back('"');  break;
+                                case '\\': value.push_back('\\'); break;
+                                case '/':  value.push_back('/');  break;
+                                case 'b':  value.push_back('\b'); break;
+                                case 'f':  value.push_back('\f'); break;
+                                case 'n':  value.push_back('\n'); break;
+                                case 'r':  value.push_back('\r'); break;
+                                case 't':  value.push_back('\t'); break;
+                                default:   value.push_back(esc);  break;
+                            }
+                        } else if (vc == '"') {
+                            return value;
+                        } else {
+                            value.push_back(vc);
+                        }
+                    }
+                    return {};
+                }
+                if (json[cursor] == '{' || json[cursor] == '[') {
+                    const size_t start = cursor;
+                    int nested = 0;
+                    bool ns = false;
+                    bool ne = false;
+                    while (cursor < json.size()) {
+                        const char nc = json[cursor++];
+                        if (ns) {
+                            if (ne) ne = false;
+                            else if (nc == '\\') ne = true;
+                            else if (nc == '"') ns = false;
+                        } else if (nc == '"') {
+                            ns = true;
+                        } else if (nc == '{' || nc == '[') {
+                            ++nested;
+                        } else if (nc == '}' || nc == ']') {
+                            --nested;
+                            if (nested == 0) {
+                                return std::string(json.substr(start, cursor - start));
+                            }
+                        }
+                    }
+                    return {};
+                }
+                const size_t start = cursor;
+                while (cursor < json.size()) {
+                    const char tc = json[cursor];
+                    if (tc == ',' || tc == '}' || tc == ']' || std::isspace(static_cast<unsigned char>(tc)) != 0) {
+                        break;
+                    }
+                    ++cursor;
+                }
+                const std::string_view token = json.substr(start, cursor - start);
+                return (token == "null") ? std::string{} : std::string(token);
+            }
+            i = j + 1u;
+            continue;
         }
-        std::string_view token = json.substr(start, cursor - start);
-        if (token == "null") {
-            return {};
+        if (c == '"') {
+            inString = true;
         }
-        return std::string(token);
+        ++i;
     }
     return {};
+}
+
+std::string extractJsonObjectField(std::string_view json, std::string_view key) {
+    return extractJsonValueRaw(json, key, false);
+}
+
+std::string extractJsonStringField(std::string_view json, std::string_view key) {
+    return extractJsonValueRaw(json, key, true);
 }
 
 IpcBridge::IpcBridge() = default;
@@ -259,11 +338,12 @@ EngineStatus IpcBridge::start(const std::string& vmId, const std::string& socket
         ctrlSockPath_ = ctrlPath;
         inputSockPath_ = inputPath;
         epollFd_ = epFd;
-        wakeEventFd_ = wakeFd;
+        wakeEventFd_.store(wakeFd, std::memory_order_release);
         ctrlListenFd_ = ctrlFd;
         inputListenFd_ = inputFd;
         clients_.clear();
         recentRepliesById_.clear();
+        replyOrder_.clear();
         ctrlClientCount_.store(0u, std::memory_order_relaxed);
         inputClientCount_.store(0u, std::memory_order_relaxed);
         running_.store(true, std::memory_order_release);
@@ -275,18 +355,23 @@ EngineStatus IpcBridge::start(const std::string& vmId, const std::string& socket
 }
 
 void IpcBridge::wakeLoop() noexcept {
-    if (wakeEventFd_ >= 0) {
+    const int wfd = wakeEventFd_.load(std::memory_order_acquire);
+    if (wfd >= 0) {
         const uint64_t one = 1u;
-        const ssize_t ignored = ::write(wakeEventFd_, &one, sizeof(one));
+        const ssize_t ignored = ::write(wfd, &one, sizeof(one));
         (void)ignored;
     }
 }
 
 void IpcBridge::stop() noexcept {
-    const bool wasRunning = running_.exchange(false, std::memory_order_acq_rel);
-    if (wasRunning) {
-        wakeLoop();
-    }
+    // Serialize stop() callers so every caller waits for ioThread_ before closing FDs.
+    std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+    stopLocked();
+}
+
+void IpcBridge::stopLocked() noexcept {
+    running_.store(false, std::memory_order_release);
+    wakeLoop();
     replyCv_.notify_all();
 
     if (ioThread_.joinable()) {
@@ -301,6 +386,8 @@ void IpcBridge::stop() noexcept {
         }
     }
     clients_.clear();
+    recentRepliesById_.clear();
+    replyOrder_.clear();
     ctrlClientCount_.store(0u, std::memory_order_relaxed);
     inputClientCount_.store(0u, std::memory_order_relaxed);
 
@@ -320,9 +407,9 @@ void IpcBridge::stop() noexcept {
         ::unlink(inputSockPath_.c_str());
         inputSockPath_.clear();
     }
-    if (wakeEventFd_ >= 0) {
-        ::close(wakeEventFd_);
-        wakeEventFd_ = -1;
+    const int wfd = wakeEventFd_.exchange(-1, std::memory_order_acq_rel);
+    if (wfd >= 0) {
+        ::close(wfd);
     }
     if (epollFd_ >= 0) {
         ::close(epollFd_);
@@ -371,9 +458,10 @@ void IpcBridge::epollLoop() {
             const int fd = events[static_cast<size_t>(i)].data.fd;
             const uint32_t evMask = events[static_cast<size_t>(i)].events;
 
-            if (fd == wakeEventFd_) {
+            const int wakeFd = wakeEventFd_.load(std::memory_order_acquire);
+            if (fd == wakeFd && wakeFd >= 0) {
                 uint64_t val = 0;
-                while (::read(wakeEventFd_, &val, sizeof(val)) > 0) {}
+                while (::read(wakeFd, &val, sizeof(val)) > 0) {}
                 continue;
             }
 
@@ -420,25 +508,35 @@ void IpcBridge::acceptPendingClients(int listenFd, ChannelKind channel) {
             break;
         }
 
-        epoll_event ev{};
-        ev.events = EPOLLIN | EPOLLRDHUP;
-        ev.data.fd = clientFd;
-        if (::epoll_ctl(epollFd_, EPOLL_CTL_ADD, clientFd, &ev) != 0) {
-            ::close(clientFd);
-            continue;
-        }
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            const size_t currentCount = (channel == ChannelKind::Control)
+                ? ctrlClientCount_.load(std::memory_order_relaxed)
+                : inputClientCount_.load(std::memory_order_relaxed);
+            if (currentCount >= kMaxClientsPerChannel) {
+                ::close(clientFd);
+                continue;
+            }
 
-        std::lock_guard<std::mutex> lock(mutex_);
-        ClientConnection conn{};
-        conn.fd = clientFd;
-        conn.channel = channel;
-        conn.rxBuffer.reserve(1024u);
-        clients_.emplace(clientFd, std::move(conn));
+            epoll_event ev{};
+            ev.events = EPOLLIN | EPOLLRDHUP;
+            ev.data.fd = clientFd;
+            if (::epoll_ctl(epollFd_, EPOLL_CTL_ADD, clientFd, &ev) != 0) {
+                ::close(clientFd);
+                continue;
+            }
 
-        if (channel == ChannelKind::Control) {
-            ctrlClientCount_.fetch_add(1u, std::memory_order_relaxed);
-        } else {
-            inputClientCount_.fetch_add(1u, std::memory_order_relaxed);
+            ClientConnection conn{};
+            conn.fd = clientFd;
+            conn.channel = channel;
+            conn.rxBuffer.reserve(1024u);
+            clients_.emplace(clientFd, std::move(conn));
+
+            if (channel == ChannelKind::Control) {
+                ctrlClientCount_.fetch_add(1u, std::memory_order_relaxed);
+            } else {
+                inputClientCount_.fetch_add(1u, std::memory_order_relaxed);
+            }
         }
     }
 }
@@ -456,16 +554,32 @@ void IpcBridge::handleClientReadable(int clientFd) {
 
         ClientConnection& conn = it->second;
         std::array<uint8_t, 8192> chunk{};
+        size_t bytesReadThisTurn = 0;
 
-        while (true) {
+        while (bytesReadThisTurn < kMaxReadBytesPerTurn) {
             const ssize_t n = ::recv(clientFd, chunk.data(), chunk.size(), MSG_DONTWAIT);
             if (n > 0) {
+                bytesReadThisTurn += static_cast<size_t>(n);
                 if (conn.channel == ChannelKind::Control) {
+                    const size_t buffered = conn.rxBuffer.size() - conn.rxOffset;
+                    if (buffered + static_cast<size_t>(n) > (kMaxControlFrameBytes + 4u)) {
+                        CONCORDE_LOGW("Dropping flooding control client fd=%d", clientFd);
+                        closeClientLocked(clientFd);
+                        return;
+                    }
                     conn.rxBuffer.insert(
                         conn.rxBuffer.end(),
                         chunk.data(),
                         chunk.data() + static_cast<size_t>(n)
                     );
+                    if (conn.rxBuffer.size() - conn.rxOffset >= 4u) {
+                        const uint32_t peekLen = decodeUint32Be(conn.rxBuffer.data() + conn.rxOffset);
+                        if (peekLen == 0u || peekLen > kMaxControlFrameBytes) {
+                            CONCORDE_LOGW("Dropping control client fd=%d due to invalid frame size=%u", clientFd, peekLen);
+                            closeClientLocked(clientFd);
+                            return;
+                        }
+                    }
                 }
             } else if (n == 0) {
                 closeClientLocked(clientFd);
@@ -483,61 +597,7 @@ void IpcBridge::handleClientReadable(int clientFd) {
         }
 
         if (conn.channel == ChannelKind::Control) {
-            while (conn.rxBuffer.size() >= 4u) {
-                const uint32_t payloadLen = decodeUint32Be(conn.rxBuffer.data());
-                if (payloadLen == 0u || payloadLen > kMaxControlFrameBytes) {
-                    CONCORDE_LOGW("Dropping control client fd=%d due to invalid frame size=%u", clientFd, payloadLen);
-                    closeClientLocked(clientFd);
-                    return;
-                }
-                if (conn.rxBuffer.size() < 4u + static_cast<size_t>(payloadLen)) {
-                    break;
-                }
-
-                std::string payload(
-                    reinterpret_cast<const char*>(conn.rxBuffer.data() + 4),
-                    static_cast<size_t>(payloadLen)
-                );
-                conn.rxBuffer.erase(
-                    conn.rxBuffer.begin(),
-                    conn.rxBuffer.begin() + static_cast<std::ptrdiff_t>(4u + payloadLen)
-                );
-
-                lastInboundCtrlMsg_ = payload;
-                std::string msgId = extractJsonStringField(payload, "id");
-                if (msgId.empty()) {
-                    msgId = extractJsonStringField(payload, "correlationId");
-                }
-                if (msgId.empty()) {
-                    msgId = extractJsonStringField(payload, "requestId");
-                }
-                if (msgId.empty()) {
-                    msgId = extractJsonStringField(payload, "messageId");
-                }
-                std::string method = extractJsonStringField(payload, "method");
-                if (method.empty()) {
-                    method = extractJsonStringField(payload, "type");
-                }
-
-                // Auto-respond to guest container heartbeat / ping frames
-                if (method == "guest.heartbeat" || method == "guest.ping") {
-                    std::string ack = "{\"jsonrpc\":\"2.0\",\"id\":\"" + jsonEscape(msgId.empty() ? "0" : msgId) +
-                                      "\",\"result\":{\"status\":\"alive\",\"vmId\":\"" + jsonEscape(vmId_) + "\"}}";
-                    uint8_t lenPrefix[4]{};
-                    encodeUint32Be(static_cast<uint32_t>(ack.size()), lenPrefix);
-                    conn.txBuffer.insert(conn.txBuffer.end(), lenPrefix, lenPrefix + 4);
-                    conn.txBuffer.insert(conn.txBuffer.end(), ack.begin(), ack.end());
-                    updateClientEpollEventsLocked(conn);
-                } else if ((method.empty() || method == "ack.response" || method == "root.decision") && !msgId.empty()) {
-                    if (recentRepliesById_.size() >= kMaxCachedReplies) {
-                        recentRepliesById_.erase(recentRepliesById_.begin());
-                    }
-                    recentRepliesById_[msgId] = payload;
-                    replyCv_.notify_all();
-                }
-
-                inboundControlMessages.push_back(std::move(payload));
-            }
+            drainControlFramesLocked(conn, inboundControlMessages);
             handlerCopy = ctrlHandler_;
         }
     }
@@ -549,6 +609,77 @@ void IpcBridge::handleClientReadable(int clientFd) {
     }
 }
 
+void IpcBridge::drainControlFramesLocked(
+    ClientConnection& conn,
+    std::vector<std::string>& outMessages
+) {
+    while ((conn.rxBuffer.size() - conn.rxOffset) >= 4u) {
+        const uint8_t* ptr = conn.rxBuffer.data() + conn.rxOffset;
+        const uint32_t payloadLen = decodeUint32Be(ptr);
+        if (payloadLen == 0u || payloadLen > kMaxControlFrameBytes) {
+            closeClientLocked(conn.fd);
+            return;
+        }
+        if ((conn.rxBuffer.size() - conn.rxOffset) < 4u + static_cast<size_t>(payloadLen)) {
+            break;
+        }
+
+        std::string payload(reinterpret_cast<const char*>(ptr + 4u), static_cast<size_t>(payloadLen));
+        conn.rxOffset += 4u + static_cast<size_t>(payloadLen);
+
+        lastInboundCtrlMsg_ = payload;
+        std::string msgId = extractJsonStringField(payload, "id");
+        if (msgId.empty()) msgId = extractJsonStringField(payload, "correlationId");
+        if (msgId.empty()) msgId = extractJsonStringField(payload, "requestId");
+        if (msgId.empty()) msgId = extractJsonStringField(payload, "messageId");
+
+        std::string method = extractJsonStringField(payload, "method");
+        if (method.empty()) {
+            const std::string nestedPayload = extractJsonObjectField(payload, "payload");
+            if (!nestedPayload.empty()) {
+                method = extractJsonStringField(nestedPayload, "type");
+            }
+        }
+        if (method.empty()) {
+            method = extractJsonStringField(payload, "type");
+        }
+
+        if (method == "guest.heartbeat" || method == "guest.ping") {
+            std::string ack = "{\"jsonrpc\":\"2.0\",\"id\":\"" + jsonEscape(msgId.empty() ? "0" : msgId) +
+                              "\",\"result\":{\"status\":\"alive\",\"vmId\":\"" + jsonEscape(vmId_) + "\"}}";
+            const size_t ackFrameSize = 4u + ack.size();
+            const size_t pendingTx = conn.txBuffer.size() - conn.txOffset;
+            if (pendingTx + ackFrameSize <= kMaxClientTxBufferBytes) {
+                uint8_t lenPrefix[4]{};
+                encodeUint32Be(static_cast<uint32_t>(ack.size()), lenPrefix);
+                conn.txBuffer.insert(conn.txBuffer.end(), lenPrefix, lenPrefix + 4);
+                conn.txBuffer.insert(conn.txBuffer.end(), ack.begin(), ack.end());
+                updateClientEpollEventsLocked(conn);
+            }
+        } else if ((method.empty() || method == "ack.response" || method == "root.decision") && !msgId.empty()) {
+            while (recentRepliesById_.size() >= kMaxCachedReplies && !replyOrder_.empty()) {
+                recentRepliesById_.erase(replyOrder_.front());
+                replyOrder_.pop_front();
+            }
+            if (recentRepliesById_.find(msgId) == recentRepliesById_.end()) {
+                replyOrder_.push_back(msgId);
+            }
+            recentRepliesById_[msgId] = payload;
+            replyCv_.notify_all();
+        }
+
+        outMessages.push_back(std::move(payload));
+    }
+
+    if (conn.rxOffset >= conn.rxBuffer.size()) {
+        conn.rxBuffer.clear();
+        conn.rxOffset = 0;
+    } else if (conn.rxOffset >= 4096u) {
+        conn.rxBuffer.erase(conn.rxBuffer.begin(), conn.rxBuffer.begin() + static_cast<std::ptrdiff_t>(conn.rxOffset));
+        conn.rxOffset = 0;
+    }
+}
+
 void IpcBridge::handleClientWritable(int clientFd) {
     std::lock_guard<std::mutex> lock(mutex_);
     auto it = clients_.find(clientFd);
@@ -557,18 +688,15 @@ void IpcBridge::handleClientWritable(int clientFd) {
     }
 
     ClientConnection& conn = it->second;
-    while (!conn.txBuffer.empty()) {
+    while (conn.txOffset < conn.txBuffer.size()) {
         const ssize_t sent = ::send(
             clientFd,
-            conn.txBuffer.data(),
-            conn.txBuffer.size(),
+            conn.txBuffer.data() + conn.txOffset,
+            conn.txBuffer.size() - conn.txOffset,
             MSG_NOSIGNAL | MSG_DONTWAIT
         );
         if (sent > 0) {
-            conn.txBuffer.erase(
-                conn.txBuffer.begin(),
-                conn.txBuffer.begin() + static_cast<std::ptrdiff_t>(sent)
-            );
+            conn.txOffset += static_cast<size_t>(sent);
         } else if (sent < 0 && errno == EINTR) {
             continue;
         } else if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
@@ -577,6 +705,13 @@ void IpcBridge::handleClientWritable(int clientFd) {
             closeClientLocked(clientFd);
             return;
         }
+    }
+    if (conn.txOffset >= conn.txBuffer.size()) {
+        conn.txBuffer.clear();
+        conn.txOffset = 0;
+    } else if (conn.txOffset >= 8192u) {
+        conn.txBuffer.erase(conn.txBuffer.begin(), conn.txBuffer.begin() + static_cast<std::ptrdiff_t>(conn.txOffset));
+        conn.txOffset = 0;
     }
 
     updateClientEpollEventsLocked(conn);
@@ -613,7 +748,8 @@ void IpcBridge::updateClientEpollEventsLocked(const ClientConnection& conn) noex
         return;
     }
     epoll_event ev{};
-    ev.events = EPOLLIN | EPOLLRDHUP | (conn.txBuffer.empty() ? 0u : EPOLLOUT);
+    const bool hasPendingTx = (conn.txOffset < conn.txBuffer.size());
+    ev.events = EPOLLIN | EPOLLRDHUP | (hasPendingTx ? EPOLLOUT : 0u);
     ev.data.fd = conn.fd;
     ::epoll_ctl(epollFd_, EPOLL_CTL_MOD, conn.fd, &ev);
 }
@@ -635,8 +771,15 @@ void IpcBridge::enqueueToChannelLocked(
             continue;
         }
 
+        // Enforce TX cap atomically BEFORE sending a single byte so stream framing never splits!
+        const size_t pendingTx = conn.txBuffer.size() - conn.txOffset;
+        if (pendingTx + len > kMaxClientTxBufferBytes) {
+            CONCORDE_LOGW("TX buffer full for client fd=%d; dropping whole frame (%zu bytes)", fd, len);
+            continue;
+        }
+
         size_t offset = 0;
-        if (conn.txBuffer.empty()) {
+        if (pendingTx == 0u) {
             while (offset < len) {
                 const ssize_t sent = ::send(
                     fd,
@@ -652,7 +795,7 @@ void IpcBridge::enqueueToChannelLocked(
                     break;
                 } else {
                     deadFds.push_back(fd);
-                    offset = len; // mark handled via deadFds
+                    offset = len;
                     break;
                 }
             }
@@ -663,15 +806,10 @@ void IpcBridge::enqueueToChannelLocked(
         }
 
         if (offset < len) {
-            const size_t remaining = len - offset;
-            if (conn.txBuffer.size() + remaining <= kMaxClientTxBufferBytes) {
-                conn.txBuffer.insert(conn.txBuffer.end(), data + offset, data + len);
-                updateClientEpollEventsLocked(conn);
-                ++deliveredCount;
-            }
-        } else {
-            ++deliveredCount;
+            conn.txBuffer.insert(conn.txBuffer.end(), data + offset, data + len);
+            updateClientEpollEventsLocked(conn);
         }
+        ++deliveredCount;
     }
 
     for (const int deadFd : deadFds) {

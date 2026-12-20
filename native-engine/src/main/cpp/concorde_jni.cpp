@@ -19,13 +19,50 @@ using concorde::engine::toStatusCode;
     if (env == nullptr || jstr == nullptr) {
         return {};
     }
-    const char* utfChars = env->GetStringUTFChars(jstr, nullptr);
-    if (utfChars == nullptr) {
+    const jsize utf16Len = env->GetStringLength(jstr);
+    if (utf16Len <= 0) {
         return {};
     }
-    const jsize utfLen = env->GetStringUTFLength(jstr);
-    std::string result(utfChars, utfLen > 0 ? static_cast<size_t>(utfLen) : 0u);
-    env->ReleaseStringUTFChars(jstr, utfChars);
+    const jchar* chars = env->GetStringChars(jstr, nullptr);
+    if (chars == nullptr) {
+        return {};
+    }
+
+    // Standard UTF-16 -> UTF-8 conversion (handles surrogate pairs / emojis without CheckJNI Modified UTF-8 aborts).
+    std::string result;
+    result.reserve(static_cast<size_t>(utf16Len));
+    for (jsize i = 0; i < utf16Len; ++i) {
+        uint32_t cp = chars[i];
+        if (cp >= 0xD800u && cp <= 0xDBFFu && (i + 1) < utf16Len) {
+            const uint32_t low = chars[i + 1];
+            if (low >= 0xDC00u && low <= 0xDFFFu) {
+                cp = 0x10000u + (((cp - 0xD800u) << 10u) | (low - 0xDC00u));
+                ++i;
+            } else {
+                cp = 0xFFFDu;
+            }
+        } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+            cp = 0xFFFDu;
+        }
+
+        if (cp <= 0x7Fu) {
+            result.push_back(static_cast<char>(cp));
+        } else if (cp <= 0x7FFu) {
+            result.push_back(static_cast<char>(0xC0u | (cp >> 6u)));
+            result.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else if (cp <= 0xFFFFu) {
+            result.push_back(static_cast<char>(0xE0u | (cp >> 12u)));
+            result.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            result.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        } else {
+            result.push_back(static_cast<char>(0xF0u | (cp >> 18u)));
+            result.push_back(static_cast<char>(0x80u | ((cp >> 12u) & 0x3Fu)));
+            result.push_back(static_cast<char>(0x80u | ((cp >> 6u) & 0x3Fu)));
+            result.push_back(static_cast<char>(0x80u | (cp & 0x3Fu)));
+        }
+    }
+
+    env->ReleaseStringChars(jstr, chars);
     return result;
 }
 
@@ -53,7 +90,50 @@ using concorde::engine::toStatusCode;
     if (env == nullptr) {
         return nullptr;
     }
-    return env->NewStringUTF(str.c_str());
+    // Standard UTF-8 -> UTF-16 conversion passed to NewString() so non-BMP emojis never trip CheckJNI.
+    std::vector<jchar> utf16;
+    utf16.reserve(str.size());
+    size_t i = 0;
+    while (i < str.size()) {
+        const uint8_t b0 = static_cast<uint8_t>(str[i]);
+        uint32_t cp = 0xFFFDu;
+        size_t adv = 1u;
+        if (b0 < 0x80u) {
+            cp = b0;
+        } else if ((b0 & 0xE0u) == 0xC0u && i + 1u < str.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(str[i + 1u]);
+            if ((b1 & 0xC0u) == 0x80u) {
+                cp = ((b0 & 0x1Fu) << 6u) | (b1 & 0x3Fu);
+                adv = 2u;
+            }
+        } else if ((b0 & 0xF0u) == 0xE0u && i + 2u < str.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(str[i + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(str[i + 2u]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u) {
+                cp = ((b0 & 0x0Fu) << 12u) | ((b1 & 0x3Fu) << 6u) | (b2 & 0x3Fu);
+                adv = 3u;
+            }
+        } else if ((b0 & 0xF8u) == 0xF0u && i + 3u < str.size()) {
+            const uint8_t b1 = static_cast<uint8_t>(str[i + 1u]);
+            const uint8_t b2 = static_cast<uint8_t>(str[i + 2u]);
+            const uint8_t b3 = static_cast<uint8_t>(str[i + 3u]);
+            if ((b1 & 0xC0u) == 0x80u && (b2 & 0xC0u) == 0x80u && (b3 & 0xC0u) == 0x80u) {
+                cp = ((b0 & 0x07u) << 18u) | ((b1 & 0x3Fu) << 12u) | ((b2 & 0x3Fu) << 6u) | (b3 & 0x3Fu);
+                adv = 4u;
+            }
+        }
+        i += adv;
+        if (cp <= 0xFFFFu) {
+            utf16.push_back(static_cast<jchar>(cp));
+        } else if (cp <= 0x10FFFFu) {
+            const uint32_t v = cp - 0x10000u;
+            utf16.push_back(static_cast<jchar>(0xD800u | (v >> 10u)));
+            utf16.push_back(static_cast<jchar>(0xDC00u | (v & 0x3FFu)));
+        } else {
+            utf16.push_back(static_cast<jchar>(0xFFFDu));
+        }
+    }
+    return env->NewString(utf16.data(), static_cast<jsize>(utf16.size()));
 }
 
 } // namespace

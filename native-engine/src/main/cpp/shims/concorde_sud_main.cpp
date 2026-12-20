@@ -213,16 +213,16 @@ bool queryFluidCloudPolicy(
     const std::string& command,
     bool& outAllow
 ) {
+    // SECURITY: Fail CLOSED whenever Fluid Cloud policy bridge is unreachable, fails, or times out.
+    outAllow = false;
     const char* ctrlSock = std::getenv("CONCORDE_CTRL_SOCK");
     if (ctrlSock == nullptr || *ctrlSock == '\0') {
-        outAllow = true; // Container default pre-rooted policy when offline from Fluid Cloud bridge
-        return true;
+        return false;
     }
 
-    const int ctrlFd = connectUnixSocket(ctrlSock, 800);
+    const int ctrlFd = connectUnixSocket(ctrlSock, 1200);
     if (ctrlFd < 0) {
-        outAllow = true;
-        return true;
+        return false;
     }
 
     const std::string requestJson =
@@ -234,14 +234,13 @@ bool queryFluidCloudPolicy(
 
     if (!sendFrame(ctrlFd, requestJson)) {
         ::close(ctrlFd);
-        outAllow = true;
-        return true;
+        return false;
     }
 
     pollfd pfd{};
     pfd.fd = ctrlFd;
     pfd.events = POLLIN;
-    const int pr = ::poll(&pfd, 1, 750);
+    const int pr = ::poll(&pfd, 1, 30000); // 30s approval window for user to tap Allow/Deny
     if (pr > 0 && (pfd.revents & POLLIN) != 0) {
         std::string reply;
         if (recvFrame(ctrlFd, reply)) {
@@ -249,18 +248,23 @@ bool queryFluidCloudPolicy(
             const std::string decisionField = extractJsonField(reply, "decision");
             const std::string verdictField = extractJsonField(reply, "verdict");
             const std::string stealthField = extractJsonField(reply, "stealthUnmount");
-            if (allowField == "false" || decisionField == "deny" ||
-                verdictField == "DENY" || stealthField == "true") {
-                ::close(ctrlFd);
+            ::close(ctrlFd);
+            if (stealthField == "true" || allowField == "false" ||
+                decisionField == "deny" || verdictField == "DENY") {
                 outAllow = false;
                 return true;
             }
+            if (allowField == "true" || decisionField == "allow" ||
+                verdictField == "ALLOW_ONCE" || verdictField == "ALLOW_ALWAYS") {
+                outAllow = true;
+                return true;
+            }
+            return false;
         }
     }
 
     ::close(ctrlFd);
-    outAllow = true;
-    return true;
+    return false;
 }
 
 int runSudDaemon(const std::string& socketPath) {
@@ -317,6 +321,13 @@ int runSudDaemon(const std::string& socketPath) {
             continue;
         }
 
+        // Prevent a stalled or malicious client from hanging the single-threaded daemon forever.
+        timeval clientTv{};
+        clientTv.tv_sec = 5;
+        clientTv.tv_usec = 0;
+        (void)::setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &clientTv, sizeof(clientTv));
+        (void)::setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &clientTv, sizeof(clientTv));
+
         uid_t peerUid = 0;
         pid_t peerPid = 0;
 #if defined(SO_PEERCRED)
@@ -330,8 +341,11 @@ int runSudDaemon(const std::string& socketPath) {
 
         std::string reqPayload;
         if (recvFrame(clientFd, reqPayload)) {
-            const std::string reqId = extractJsonField(reqPayload, "id");
-            const std::string method = extractJsonField(reqPayload, "method");
+            std::string reqId = extractJsonField(reqPayload, "id");
+            if (reqId.empty()) reqId = extractJsonField(reqPayload, "messageId");
+            if (reqId.empty()) reqId = extractJsonField(reqPayload, "requestId");
+            std::string method = extractJsonField(reqPayload, "method");
+            if (method.empty()) method = extractJsonField(reqPayload, "type");
             const std::string safeId = reqId.empty() ? "sud-0" : reqId;
 
             if (method == "root.stealth_unmount") {
@@ -350,6 +364,25 @@ int runSudDaemon(const std::string& socketPath) {
                     "{\"jsonrpc\":\"2.0\",\"id\":\"" + escapeJson(safeId) +
                     "\",\"method\":\"root.decision\",\"result\":{\"status\":\"ok\",\"stealth\":" +
                     std::string(stealthUnmounted ? "true" : "false") + "}}";
+                (void)sendFrame(clientFd, resp);
+            } else if (method == "root.decision") {
+                // Support shared-protocol IpcEnvelope root.decision (stealthUnmount update + ack)
+                const std::string stealthArg = extractJsonField(reqPayload, "stealthUnmount");
+                if (!stealthArg.empty()) {
+                    stealthUnmounted = (stealthArg == "true");
+                    if (stealthUnmounted) {
+                        const int flagFd = ::open(stealthFlagFile.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                        if (flagFd >= 0) ::close(flagFd);
+                    } else {
+                        ::unlink(stealthFlagFile.c_str());
+                    }
+                }
+                const std::string verdictArg = extractJsonField(reqPayload, "verdict");
+                const std::string resp =
+                    "{\"jsonrpc\":\"2.0\",\"id\":\"" + escapeJson(safeId) +
+                    "\",\"method\":\"ack.response\",\"result\":{\"ok\":true,\"verdict\":\"" +
+                    escapeJson(verdictArg.empty() ? "DENY" : verdictArg) +
+                    "\",\"stealth\":" + std::string(stealthUnmounted ? "true" : "false") + "}}";
                 (void)sendFrame(clientFd, resp);
             } else if (method == "root.request") {
                 const std::string command = extractJsonField(reqPayload, "command");

@@ -176,6 +176,7 @@ bool recvLengthPrefixedFrame(int fd, std::string& outPayload) {
         if (n > 0) {
             got += static_cast<size_t>(n);
         } else if (n < 0 && errno == EINTR) {
+            if (gStopRequested != 0) return false;
             continue;
         } else {
             return false;
@@ -186,7 +187,7 @@ bool recvLengthPrefixedFrame(int fd, std::string& outPayload) {
                          (static_cast<uint32_t>(hdr[1]) << 16u) |
                          (static_cast<uint32_t>(hdr[2]) << 8u) |
                          static_cast<uint32_t>(hdr[3]);
-    if (len > 4u * 1024u * 1024u) {
+    if (len == 0u || len > 4u * 1024u * 1024u) {
         return false;
     }
 
@@ -197,6 +198,7 @@ bool recvLengthPrefixedFrame(int fd, std::string& outPayload) {
         if (n > 0) {
             bodyGot += static_cast<size_t>(n);
         } else if (n < 0 && errno == EINTR) {
+            if (gStopRequested != 0) return false;
             continue;
         } else {
             return false;
@@ -257,10 +259,10 @@ void applyInitRcDirectives(const std::string& rootfsDir, const std::string& init
             }
         } else if (verb == "mkdir") {
             std::string targetDir;
-            if (iss >> targetDir && !targetDir.empty()) {
-                if (targetDir.front() == '/') {
-                    ensureDirectory(rootfsDir + targetDir, 0755);
-                }
+            if (iss >> targetDir && !targetDir.empty() &&
+                targetDir.front() == '/' &&
+                targetDir.find("..") == std::string::npos) {
+                ensureDirectory(rootfsDir + targetDir, 0755);
             }
         }
     }
@@ -275,6 +277,14 @@ pid_t launchSudDaemonIfAvailable(const std::string& socketDir) noexcept {
     const std::string sudSock = socketDir + "/concorde_sud.sock";
     const pid_t pid = ::fork();
     if (pid == 0) {
+        // Ensure shared framebuffer fd is never leaked into concorde-sud
+        const char* shmFdEnv = std::getenv("CONCORDE_FB_SHM_FD");
+        if (shmFdEnv != nullptr && *shmFdEnv != '\0') {
+            const int shmFd = std::atoi(shmFdEnv);
+            if (shmFd >= 3) {
+                ::close(shmFd);
+            }
+        }
         std::string arg0 = "libconcorde_sud.so";
         std::string arg1 = "--daemon";
         std::string arg2 = sudSock;
@@ -322,7 +332,20 @@ int bootContainerLoop(
 
     // Opportunistic unprivileged namespace isolation hook (non-fatal on SELinux-enforcing stock kernels)
 #if defined(CLONE_NEWUSER) && defined(CLONE_NEWNS)
+    const uid_t hostUid = ::getuid();
+    const gid_t hostGid = ::getgid();
     if (::unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0) {
+        auto writeProcText = [](const char* path, const std::string& value) {
+            const int pfd = ::open(path, O_WRONLY | O_CLOEXEC);
+            if (pfd >= 0) {
+                const ssize_t ignored = ::write(pfd, value.data(), value.size());
+                (void)ignored;
+                ::close(pfd);
+            }
+        };
+        writeProcText("/proc/self/setgroups", "deny");
+        writeProcText("/proc/self/uid_map", "0 " + std::to_string(static_cast<unsigned int>(hostUid)) + " 1\n");
+        writeProcText("/proc/self/gid_map", "0 " + std::to_string(static_cast<unsigned int>(hostGid)) + " 1\n");
         BOOT_LOGI("Entered isolated user+mount namespace for rootfs=%s", rootfsDir.c_str());
     }
 #endif
@@ -410,7 +433,25 @@ int bootContainerLoop(
     if (sudPid > 0) {
         (void)::kill(sudPid, SIGTERM);
         int sudStatus = 0;
-        (void)::waitpid(sudPid, &sudStatus, 0);
+        bool sudReaped = false;
+        for (int i = 0; i < 20; ++i) {
+            const pid_t wr = ::waitpid(sudPid, &sudStatus, WNOHANG);
+            if (wr == sudPid || (wr < 0 && errno == ECHILD)) {
+                sudReaped = true;
+                break;
+            }
+            ::usleep(50'000);
+        }
+        if (!sudReaped) {
+            (void)::kill(sudPid, SIGKILL);
+            for (int i = 0; i < 10; ++i) {
+                const pid_t wr = ::waitpid(sudPid, &sudStatus, WNOHANG);
+                if (wr == sudPid || (wr < 0 && errno == ECHILD)) {
+                    break;
+                }
+                ::usleep(25'000);
+            }
+        }
     }
 
     BOOT_LOGI("Concorde bootstrapper exiting cleanly");

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <limits>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -49,7 +50,11 @@ namespace {
 } // namespace
 
 SurfaceCompositor::SurfaceCompositor()
-    : splashEpoch_(std::chrono::steady_clock::now()) {}
+    : splashEpochNs_(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now().time_since_epoch()
+          ).count()
+      ) {}
 
 SurfaceCompositor::~SurfaceCompositor() {
     shutdown();
@@ -64,12 +69,20 @@ EngineStatus SurfaceCompositor::configureSharedMemory(
         return EngineStatus::InvalidArgument;
     }
 
-    std::lock_guard<std::mutex> lock(windowMutex_);
-    unmapSharedMemoryLocked();
-
-    const size_t slotBytes = static_cast<size_t>(width) * static_cast<size_t>(height) * 4u;
+    // Overflow-safe buffer size math
+    const uint64_t pixelCount = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    if (pixelCount > (std::numeric_limits<size_t>::max() / 16u)) {
+        return EngineStatus::InvalidArgument;
+    }
+    const size_t slotBytes = static_cast<size_t>(pixelCount) * 4u;
     const size_t headerBytes = alignUp64(sizeof(SharedFramebufferHeader));
     const size_t totalBytes = headerBytes + (slotBytes * kFramebufferRingSlots);
+    if (totalBytes <= headerBytes || totalBytes > (512u * 1024u * 1024u)) {
+        return EngineStatus::InvalidArgument;
+    }
+
+    std::lock_guard<std::mutex> shmLock(shmMutex_);
+    unmapSharedMemoryLocked();
 
     int fd = -1;
     std::string fallbackPath;
@@ -138,7 +151,7 @@ EngineStatus SurfaceCompositor::configureSharedMemory(
         header->slotOffsets[i] = static_cast<uint32_t>(headerBytes + (static_cast<size_t>(i) * slotBytes));
     }
 
-    shmFd_ = fd;
+    shmFd_.store(fd, std::memory_order_release);
     shmBase_ = mapped;
     shmTotalBytes_ = totalBytes;
     shmHeader_ = header;
@@ -160,6 +173,9 @@ EngineStatus SurfaceCompositor::attachSurface(
     }
 
     const int32_t safeDpi = dpi > 0 ? dpi : 480;
+    std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+
+    std::thread staleThread;
     bool needStartThread = false;
 
     {
@@ -176,6 +192,8 @@ EngineStatus SurfaceCompositor::attachSurface(
         );
         if (geomResult < 0) {
             CONCORDE_LOGW("ANativeWindow_setBuffersGeometry returned %d", geomResult);
+            ANativeWindow_release(window);
+            return EngineStatus::SurfaceAttachFailed;
         }
 #endif
 
@@ -183,15 +201,26 @@ EngineStatus SurfaceCompositor::attachSurface(
         width_.store(width, std::memory_order_relaxed);
         height_.store(height, std::memory_order_relaxed);
         dpi_.store(safeDpi, std::memory_order_relaxed);
-        splashEpoch_ = std::chrono::steady_clock::now();
+        splashEpochNs_.store(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now().time_since_epoch()
+            ).count(),
+            std::memory_order_release
+        );
 
         if (!running_.load(std::memory_order_relaxed)) {
             if (renderThread_.joinable()) {
-                renderThread_.join();
+                staleThread = std::move(renderThread_);
             }
             running_.store(true, std::memory_order_release);
             needStartThread = true;
         }
+    }
+
+    // Join outside windowMutex_ so renderLoop cannot deadlock on loopCv_.wait_until re-lock.
+    if (staleThread.joinable()) {
+        loopCv_.notify_all();
+        staleThread.join();
     }
 
     if (needStartThread) {
@@ -205,6 +234,7 @@ EngineStatus SurfaceCompositor::attachSurface(
 }
 
 EngineStatus SurfaceCompositor::detachSurface() {
+    std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
     {
         std::lock_guard<std::mutex> lock(windowMutex_);
         releaseWindowLocked();
@@ -215,34 +245,52 @@ EngineStatus SurfaceCompositor::detachSurface() {
     return EngineStatus::Ok;
 }
 
+void SurfaceCompositor::setSplashActive(bool active) noexcept {
+    splashActive_.store(active, std::memory_order_release);
+    loopCv_.notify_all();
+}
+
 void SurfaceCompositor::resetGuestFramebuffer() noexcept {
-    std::lock_guard<std::mutex> lock(windowMutex_);
+    std::lock_guard<std::mutex> shmLock(shmMutex_);
     if (shmHeader_ != nullptr) {
         shmHeader_->guestReady.store(0u, std::memory_order_release);
         shmHeader_->frameSeq.store(0u, std::memory_order_release);
     }
     guestFbAttached_.store(false, std::memory_order_relaxed);
     lastConsumedSeq_ = 0;
-    splashEpoch_ = std::chrono::steady_clock::now();
+    splashEpochNs_.store(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now().time_since_epoch()
+        ).count(),
+        std::memory_order_release
+    );
 }
 
 void SurfaceCompositor::shutdown() noexcept {
+    std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
+    std::thread threadToJoin;
     {
         std::lock_guard<std::mutex> lock(windowMutex_);
         running_.store(false, std::memory_order_release);
         releaseWindowLocked();
-        unmapSharedMemoryLocked();
+        if (renderThread_.joinable()) {
+            threadToJoin = std::move(renderThread_);
+        }
     }
     loopCv_.notify_all();
-    if (renderThread_.joinable()) {
-        renderThread_.join();
+    if (threadToJoin.joinable()) {
+        threadToJoin.join();
+    }
+    {
+        std::lock_guard<std::mutex> shmLock(shmMutex_);
+        unmapSharedMemoryLocked();
     }
     fps_.store(0.0, std::memory_order_relaxed);
     frameTimeMs_.store(0.0, std::memory_order_relaxed);
 }
 
 std::string SurfaceCompositor::sharedMemoryPath() const {
-    std::lock_guard<std::mutex> lock(windowMutex_);
+    std::lock_guard<std::mutex> shmLock(shmMutex_);
     return shmFallbackPath_;
 }
 
@@ -263,9 +311,9 @@ void SurfaceCompositor::unmapSharedMemoryLocked() noexcept {
     shmHeader_ = nullptr;
     shmTotalBytes_ = 0;
 
-    if (shmFd_ >= 0) {
-        ::close(shmFd_);
-        shmFd_ = -1;
+    const int oldFd = shmFd_.exchange(-1, std::memory_order_acq_rel);
+    if (oldFd >= 0) {
+        ::close(oldFd);
     }
     if (!shmFallbackPath_.empty()) {
         ::unlink(shmFallbackPath_.c_str());
@@ -275,65 +323,118 @@ void SurfaceCompositor::unmapSharedMemoryLocked() noexcept {
 
 void SurfaceCompositor::renderLoop() {
     using Clock = std::chrono::steady_clock;
-    constexpr auto kTargetFrameInterval = std::chrono::nanoseconds(16'666'667); // 60.0 FPS
+    constexpr auto kActiveFrameInterval = std::chrono::nanoseconds(16'666'667); // 60.0 FPS
+    constexpr auto kIdleFrameInterval = std::chrono::nanoseconds(66'666'667);   // 15.0 FPS ambient
 
     auto lastPresentTime = Clock::now();
-    double smoothedFps = 60.0;
+    double smoothedFps = 0.0;
+    int consecutiveLockFailures = 0;
 
-    std::unique_lock<std::mutex> lock(windowMutex_);
     while (running_.load(std::memory_order_acquire)) {
-        if (window_ == nullptr) {
-            loopCv_.wait(lock, [this]() {
-                return !running_.load(std::memory_order_acquire) || window_ != nullptr;
-            });
-            lastPresentTime = Clock::now();
-            continue;
+        ANativeWindow* activeWindow = nullptr;
+        {
+            std::unique_lock<std::mutex> lock(windowMutex_);
+            if (window_ == nullptr) {
+                loopCv_.wait(lock, [this]() {
+                    return !running_.load(std::memory_order_acquire) || window_ != nullptr;
+                });
+                if (!running_.load(std::memory_order_acquire)) {
+                    break;
+                }
+                lastPresentTime = Clock::now();
+                continue;
+            }
+            activeWindow = window_;
+#if defined(__ANDROID__)
+            ANativeWindow_acquire(activeWindow);
+#endif
         }
 
         const auto frameStart = Clock::now();
+        bool postedFrame = false;
 
 #if defined(__ANDROID__)
         ANativeWindow_Buffer outBuffer{};
-        if (ANativeWindow_lock(window_, &outBuffer, nullptr) == 0 && outBuffer.bits != nullptr) {
-            auto* dstPixels = static_cast<uint32_t*>(outBuffer.bits);
-            const bool usedGuestFb = blitGuestFrameLocked(
-                dstPixels,
-                outBuffer.width,
-                outBuffer.height,
-                outBuffer.stride
-            );
-            if (!usedGuestFb) {
-                const float elapsedSec = std::chrono::duration<float>(frameStart - splashEpoch_).count();
-                renderBootSplashFrame(
-                    dstPixels,
-                    outBuffer.width,
-                    outBuffer.height,
-                    outBuffer.stride,
-                    elapsedSec
-                );
+        const int32_t lockRc = ANativeWindow_lock(activeWindow, &outBuffer, nullptr);
+        if (lockRc == 0) {
+            consecutiveLockFailures = 0;
+            if (outBuffer.bits != nullptr && outBuffer.width > 0 && outBuffer.height > 0 &&
+                outBuffer.stride >= outBuffer.width &&
+                (outBuffer.format == WINDOW_FORMAT_RGBA_8888 ||
+                 outBuffer.format == WINDOW_FORMAT_RGBX_8888)) {
+                auto* dstPixels = static_cast<uint32_t*>(outBuffer.bits);
+                bool usedGuestFb = false;
+                {
+                    std::lock_guard<std::mutex> shmLock(shmMutex_);
+                    usedGuestFb = blitGuestFrameLocked(
+                        dstPixels,
+                        outBuffer.width,
+                        outBuffer.height,
+                        outBuffer.stride,
+                        outBuffer.format
+                    );
+                }
+                if (!usedGuestFb) {
+                    const int64_t nowNs = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                        frameStart.time_since_epoch()
+                    ).count();
+                    const int64_t epochNs = splashEpochNs_.load(std::memory_order_acquire);
+                    const float elapsedSec = std::max(0.0f, static_cast<float>(nowNs - epochNs) * 1e-9f);
+                    renderBootSplashFrame(
+                        dstPixels,
+                        outBuffer.width,
+                        outBuffer.height,
+                        outBuffer.stride,
+                        elapsedSec
+                    );
+                }
+                postedFrame = true;
             }
-            ANativeWindow_unlockAndPost(window_);
+            // Always balance a successful ANativeWindow_lock even when bits == nullptr.
+            ANativeWindow_unlockAndPost(activeWindow);
 
-            const auto frameEnd = Clock::now();
-            const double workMs = std::chrono::duration<double, std::milli>(frameEnd - frameStart).count();
-            const double intervalSec = std::chrono::duration<double>(frameEnd - lastPresentTime).count();
-            lastPresentTime = frameEnd;
+            if (postedFrame) {
+                const auto frameEnd = Clock::now();
+                const double workMs = std::chrono::duration<double, std::milli>(frameEnd - frameStart).count();
+                const double intervalSec = std::chrono::duration<double>(frameEnd - lastPresentTime).count();
+                lastPresentTime = frameEnd;
 
-            if (intervalSec > 0.0005 && intervalSec < 1.0) {
-                const double instFps = 1.0 / intervalSec;
-                smoothedFps = (smoothedFps * 0.85) + (instFps * 0.15);
+                if (intervalSec > 0.0005 && intervalSec < 1.0) {
+                    const double instFps = 1.0 / intervalSec;
+                    smoothedFps = (smoothedFps <= 0.1) ? instFps : ((smoothedFps * 0.85) + (instFps * 0.15));
+                }
+                fps_.store(std::clamp(smoothedFps, 0.0, 120.0), std::memory_order_relaxed);
+                frameTimeMs_.store(workMs, std::memory_order_relaxed);
+                renderedFrames_.fetch_add(1u, std::memory_order_relaxed);
             }
-            fps_.store(std::clamp(smoothedFps, 0.0, 120.0), std::memory_order_relaxed);
-            frameTimeMs_.store(workMs, std::memory_order_relaxed);
-            renderedFrames_.fetch_add(1u, std::memory_order_relaxed);
+        } else {
+            ++consecutiveLockFailures;
+            if (consecutiveLockFailures >= 10) {
+                CONCORDE_LOGW("Detaching broken ANativeWindow after %d lock failures (rc=%d)", consecutiveLockFailures, lockRc);
+                std::lock_guard<std::mutex> lock(windowMutex_);
+                if (window_ == activeWindow) {
+                    releaseWindowLocked();
+                }
+                consecutiveLockFailures = 0;
+            }
         }
+        ANativeWindow_release(activeWindow);
 #else
+        (void)activeWindow;
+        (void)postedFrame;
         (void)lastPresentTime;
         (void)smoothedFps;
+        (void)consecutiveLockFailures;
 #endif
 
-        const auto nextDeadline = frameStart + kTargetFrameInterval;
-        loopCv_.wait_until(lock, nextDeadline, [this]() {
+        const auto interval = (guestFbAttached_.load(std::memory_order_relaxed) ||
+                               splashActive_.load(std::memory_order_relaxed))
+            ? kActiveFrameInterval
+            : kIdleFrameInterval;
+        const auto now = Clock::now();
+        const auto nextDeadline = std::max(now + std::chrono::milliseconds(1), frameStart + interval);
+        std::unique_lock<std::mutex> waitLock(windowMutex_);
+        loopCv_.wait_until(waitLock, nextDeadline, [this]() {
             return !running_.load(std::memory_order_acquire);
         });
     }
@@ -343,12 +444,22 @@ bool SurfaceCompositor::blitGuestFrameLocked(
     uint32_t* dstPixels,
     int32_t dstWidth,
     int32_t dstHeight,
-    int32_t dstStridePixels
+    int32_t dstStridePixels,
+    int32_t dstFormat
 ) noexcept {
-    if (shmHeader_ == nullptr || shmBase_ == nullptr || dstPixels == nullptr) {
+    if (shmHeader_ == nullptr || shmBase_ == nullptr || dstPixels == nullptr ||
+        dstWidth <= 0 || dstHeight <= 0 || dstStridePixels < dstWidth) {
         guestFbAttached_.store(false, std::memory_order_relaxed);
         return false;
     }
+
+#if defined(__ANDROID__)
+    if (dstFormat != WINDOW_FORMAT_RGBA_8888 && dstFormat != WINDOW_FORMAT_RGBX_8888) {
+        return false;
+    }
+#else
+    (void)dstFormat;
+#endif
 
     if (shmHeader_->magic != kFramebufferMagic ||
         shmHeader_->guestReady.load(std::memory_order_acquire) == 0u) {
@@ -361,9 +472,15 @@ bool SurfaceCompositor::blitGuestFrameLocked(
     const uint32_t srcStride = shmHeader_->stridePixels;
     const uint32_t slot = shmHeader_->activeSlot.load(std::memory_order_acquire) % kFramebufferRingSlots;
     const size_t offset = shmHeader_->slotOffsets[slot];
-    const size_t neededBytes = static_cast<size_t>(srcStride) * static_cast<size_t>(srcH) * 4u;
 
-    if (srcW == 0 || srcH == 0 || srcStride < srcW || offset + neededBytes > shmTotalBytes_) {
+    if (srcW == 0 || srcH == 0 || srcStride < srcW ||
+        offset < sizeof(SharedFramebufferHeader) ||
+        (offset & 3u) != 0u ||
+        offset >= shmTotalBytes_) {
+        return false;
+    }
+    const size_t remaining = shmTotalBytes_ - offset;
+    if (static_cast<size_t>(srcH) > (remaining / 4u) / static_cast<size_t>(srcStride)) {
         return false;
     }
 

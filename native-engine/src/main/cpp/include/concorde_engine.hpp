@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -175,6 +176,7 @@ struct TrinityMetricsSnapshot {
 // ============================================================================
 [[nodiscard]] std::string jsonEscape(std::string_view raw);
 [[nodiscard]] std::string extractJsonStringField(std::string_view json, std::string_view key);
+[[nodiscard]] std::string extractJsonObjectField(std::string_view json, std::string_view key);
 
 // ============================================================================
 // SurfaceCompositor: Thread-safe ANativeWindow + Shared-Memory Ring +
@@ -202,10 +204,13 @@ public:
     );
 
     EngineStatus detachSurface();
+    void setSplashActive(bool active) noexcept;
     void resetGuestFramebuffer() noexcept;
     void shutdown() noexcept;
 
-    [[nodiscard]] int sharedMemoryFd() const noexcept { return shmFd_; }
+    [[nodiscard]] int sharedMemoryFd() const noexcept {
+        return shmFd_.load(std::memory_order_acquire);
+    }
     [[nodiscard]] std::string sharedMemoryPath() const;
     [[nodiscard]] double currentFps() const noexcept {
         return fps_.load(std::memory_order_relaxed);
@@ -246,17 +251,20 @@ private:
         uint32_t* dstPixels,
         int32_t dstWidth,
         int32_t dstHeight,
-        int32_t dstStridePixels
+        int32_t dstStridePixels,
+        int32_t dstFormat = 1
     ) noexcept;
 
+    mutable std::mutex       lifecycleMutex_;
     mutable std::mutex       windowMutex_;
+    mutable std::mutex       shmMutex_;
     std::condition_variable  loopCv_;
     ANativeWindow*           window_{nullptr};
     std::atomic<int32_t>     width_{1080};
     std::atomic<int32_t>     height_{2400};
     std::atomic<int32_t>     dpi_{480};
 
-    int                      shmFd_{-1};
+    std::atomic<int>         shmFd_{-1};
     void*                    shmBase_{nullptr};
     size_t                   shmTotalBytes_{0};
     SharedFramebufferHeader* shmHeader_{nullptr};
@@ -264,12 +272,13 @@ private:
 
     std::thread              renderThread_;
     std::atomic<bool>        running_{false};
+    std::atomic<bool>        splashActive_{false};
     std::atomic<bool>        guestFbAttached_{false};
     std::atomic<double>      fps_{0.0};
     std::atomic<double>      frameTimeMs_{0.0};
     std::atomic<uint64_t>    renderedFrames_{0};
     uint64_t                 lastConsumedSeq_{0};
-    std::chrono::steady_clock::time_point splashEpoch_;
+    std::atomic<int64_t>     splashEpochNs_{0};
 };
 
 // ============================================================================
@@ -325,19 +334,24 @@ private:
         int                  fd{-1};
         ChannelKind          channel{ChannelKind::Control};
         std::vector<uint8_t> rxBuffer;
+        size_t               rxOffset{0};
         std::vector<uint8_t> txBuffer;
+        size_t               txOffset{0};
     };
 
+    void stopLocked() noexcept;
     void epollLoop();
     int createUnixListenSocket(const std::string& path);
     void acceptPendingClients(int listenFd, ChannelKind channel);
     void handleClientReadable(int clientFd);
+    void drainControlFramesLocked(ClientConnection& conn, std::vector<std::string>& outMessages);
     void handleClientWritable(int clientFd);
     void closeClientLocked(int clientFd) noexcept;
     void updateClientEpollEventsLocked(const ClientConnection& conn) noexcept;
     void enqueueToChannelLocked(ChannelKind channel, const uint8_t* data, size_t len, size_t& deliveredCount);
     void wakeLoop() noexcept;
 
+    mutable std::mutex                          lifecycleMutex_;
     mutable std::mutex                          mutex_;
     std::condition_variable                     replyCv_;
     std::string                                 vmId_;
@@ -346,12 +360,13 @@ private:
     std::string                                 inputSockPath_;
 
     int                                         epollFd_{-1};
-    int                                         wakeEventFd_{-1};
+    std::atomic<int>                            wakeEventFd_{-1};
     int                                         ctrlListenFd_{-1};
     int                                         inputListenFd_{-1};
 
     std::unordered_map<int, ClientConnection>   clients_;
     std::unordered_map<std::string, std::string> recentRepliesById_;
+    std::deque<std::string>                     replyOrder_;
     std::string                                 lastInboundCtrlMsg_;
     ControlMessageHandler                       ctrlHandler_;
 
@@ -380,9 +395,13 @@ struct VmRuntimeContext {
     std::string                         sudBinPath;
     uint32_t                            ramLimitMb{2048};
 
+    mutable std::mutex                  processLifecycleMutex;
     mutable std::mutex                  stateMutex;
     VmLifecycleState                    state{VmLifecycleState::Uninitialized};
     pid_t                               guestPid{-1};
+    uint32_t                            displayWidth{1080};
+    uint32_t                            displayHeight{2400};
+    uint32_t                            displayDpi{480};
     std::chrono::steady_clock::time_point bootTimestamp{};
     CpuSampleState                      cpuSample{};
     std::string                         trinityMode{"BALANCED"};
@@ -459,13 +478,15 @@ public:
 
 private:
     [[nodiscard]] std::shared_ptr<VmRuntimeContext> findContext(const std::string& vmId) const;
+    EngineStatus stopGuestContext(const std::shared_ptr<VmRuntimeContext>& ctx, bool forceKill);
     static bool validateAndPrepareRootfs(const std::string& rootfsDir);
     static bool containsUnsafePathTraversal(std::string_view path) noexcept;
-    static void refreshChildLivenessLocked(VmRuntimeContext& ctx) noexcept;
+    static void refreshChildLivenessLocked(VmRuntimeContext& ctx, bool& outExited) noexcept;
     static double sampleProcCpuPercentLocked(VmRuntimeContext& ctx) noexcept;
     static uint32_t sampleProcRssMb(pid_t pid) noexcept;
     static double sampleDeviceThermalCelsius() noexcept;
 
+    std::mutex                                                         initMutex_;
     mutable std::shared_mutex                                          registryMutex_;
     std::unordered_map<std::string, std::shared_ptr<VmRuntimeContext>> vms_;
 };
