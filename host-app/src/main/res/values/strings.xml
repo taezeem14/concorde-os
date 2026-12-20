@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ConcordeOS</string>
+    <string name="notification_channel_name">ConcordeOS Hypervisor</string>
+    <string name="notification_channel_description">Ongoing runtime controls and live status for active ConcordeOS guest containers.</string>
+    <string name="notification_action_stop">Stop VM</string>
+    <string name="notification_action_snapshot">Quick Snapshot</string>
+</resources>
