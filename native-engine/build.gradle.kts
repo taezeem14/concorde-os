@@ -46,12 +46,29 @@ val isWindowsHost = org.gradle.internal.os.OperatingSystem.current().isWindows
 val wayondroidTawcScript = rootProject.file("third_party/wayondroid/tawcroot/build.sh")
 if (!isWindowsHost && wayondroidTawcScript.exists()) {
     val ndkDirProvider = androidComponents.sdkComponents.ndkDirectory
+    val sdkDirProvider = androidComponents.sdkComponents.sdkDirectory
     for ((abi, scriptAbi) in listOf("arm64-v8a" to "aarch64", "x86_64" to "x86_64")) {
         val buildTask = tasks.register<Exec>("buildTawcroot${scriptAbi.replaceFirstChar { it.uppercase() }}") {
             workingDir = rootProject.projectDir
             doFirst {
                 wayondroidTawcScript.setExecutable(true)
-                environment("ANDROID_NDK_HOME", ndkDirProvider.get().asFile.path)
+                val sdkDir = runCatching { sdkDirProvider.orNull?.asFile }.getOrNull()
+                    ?: System.getenv("ANDROID_HOME")?.takeIf { it.isNotBlank() }?.let(::File)
+                    ?: System.getenv("ANDROID_SDK_ROOT")?.takeIf { it.isNotBlank() }?.let(::File)
+                val ndkDir = runCatching { ndkDirProvider.orNull?.asFile?.path }.getOrNull()
+                    ?: System.getenv("ANDROID_NDK_HOME")?.takeIf { it.isNotBlank() }
+                    ?: System.getenv("ANDROID_NDK_ROOT")?.takeIf { it.isNotBlank() }
+                    ?: sdkDir?.resolve("ndk")
+                        ?.listFiles()
+                        ?.filter { it.isDirectory }
+                        ?.maxByOrNull { it.name }
+                        ?.path
+                if (sdkDir != null) {
+                    environment("ANDROID_HOME", sdkDir.path)
+                }
+                if (!ndkDir.isNullOrBlank()) {
+                    environment("ANDROID_NDK_HOME", ndkDir)
+                }
             }
             commandLine("bash", "third_party/wayondroid/tawcroot/build.sh", "--abi=$scriptAbi")
             inputs.file(wayondroidTawcScript)
