@@ -82,6 +82,7 @@ REPO_DIR="$(cd "$TAWCROOT_DIR/.." && pwd)"
 BUILD_ROOT="$REPO_DIR/../../build/wayondroid"
 JNILIBS_DIR="$REPO_DIR/../../native-engine/src/main/jniLibs"
 CLEAT_DIR="$REPO_DIR/deps/cleat"
+TESTHOST_DIR="$TAWCROOT_DIR/tests/testhost"
 
 setup_cleat() {
     echo "ERROR: host/test cleat builds are not vendored in ConcordeOS." >&2
