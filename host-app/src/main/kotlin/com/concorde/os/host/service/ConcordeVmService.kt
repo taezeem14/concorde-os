@@ -10,14 +10,17 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.concorde.os.host.ConcordeHostApp
 import com.concorde.os.host.R
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -36,43 +39,76 @@ class ConcordeVmService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        val action = intent?.action ?: ACTION_START
-        val vmId = intent?.getStringExtra(EXTRA_VM_ID).orEmpty()
-        val vmName = intent?.getStringExtra(EXTRA_VM_NAME).orEmpty().ifBlank { "ConcordeOS VM" }
-        val trinityMode = intent?.getStringExtra(EXTRA_TRINITY_MODE).orEmpty().ifBlank { "PERFORMANCE" }
+        if (intent == null) {
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        val action = intent.action ?: ACTION_START
+        val vmId = intent.getStringExtra(EXTRA_VM_ID).orEmpty()
+        val vmName = intent.getStringExtra(EXTRA_VM_NAME).orEmpty().ifBlank { "ConcordeOS VM" }
+        val trinityMode = intent.getStringExtra(EXTRA_TRINITY_MODE).orEmpty().ifBlank { "PERFORMANCE" }
 
         when (action) {
             ACTION_STOP -> {
-                if (vmId.isNotBlank()) {
-                    serviceScope.launch {
-                        val app = application as? ConcordeHostApp
-                        app?.container?.vmRepository?.stopInstance(vmId, force = false)
+                val app = application as? ConcordeHostApp
+                if (app == null) {
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
+                serviceScope.launch {
+                    val shouldStopService = try {
+                        if (vmId.isNotBlank()) {
+                            app.container.vmRepository.stopInstance(vmId, force = false)
+                        }
+                        !app.container.vmRepository.hasActiveInstances()
+                    } catch (ce: CancellationException) {
+                        throw ce
+                    } catch (t: Throwable) {
+                        Log.e(TAG, "Failed to stop VM $vmId from foreground service", t)
+                        true
+                    }
+                    if (shouldStopService) {
+                        withContext(Dispatchers.Main) {
+                            stopForeground(STOP_FOREGROUND_REMOVE)
+                            stopSelf()
+                        }
                     }
                 }
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
                 return START_NOT_STICKY
             }
 
             ACTION_QUICK_SNAPSHOT -> {
+                promoteToForeground(buildNotification(vmId, vmName, trinityMode))
                 if (vmId.isNotBlank()) {
                     serviceScope.launch {
                         val stamp = SimpleDateFormat("HHmmss", Locale.US).format(Date())
                         val app = application as? ConcordeHostApp
-                        app?.container?.vmRepository?.createSnapshot(
-                            vmId = vmId,
-                            label = "Quick Snapshot $stamp",
-                            passphrase = null,
-                        )
+                        try {
+                            app?.container?.vmRepository?.createSnapshot(
+                                vmId = vmId,
+                                label = "Quick Snapshot $stamp",
+                                passphrase = null,
+                            )
+                        } catch (ce: CancellationException) {
+                            throw ce
+                        } catch (t: Throwable) {
+                            Log.e(TAG, "Quick snapshot failed for VM $vmId", t)
+                            postStatusNotification(
+                                title = "$vmName · Snapshot Failed",
+                                text = t.message ?: "Unable to create snapshot",
+                            )
+                        }
                     }
                 }
-                promoteToForeground(buildNotification(vmId, vmName, trinityMode))
-                return START_STICKY
+                return START_NOT_STICKY
             }
 
             else -> {
                 promoteToForeground(buildNotification(vmId, vmName, trinityMode))
-                return START_STICKY
+                return START_NOT_STICKY
             }
         }
     }
@@ -110,6 +146,18 @@ class ConcordeVmService : Service() {
             enableVibration(false)
         }
         manager.createNotificationChannel(channel)
+    }
+
+    private fun postStatusNotification(title: String, text: String) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val notification = NotificationCompat.Builder(this, CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setAutoCancel(true)
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .build()
+        manager.notify(NOTIFICATION_ID_STATUS, notification)
     }
 
     private fun buildNotification(
@@ -180,6 +228,8 @@ class ConcordeVmService : Service() {
     companion object {
         const val CHANNEL_ID: String = "concorde_hypervisor"
         const val NOTIFICATION_ID: Int = 16001
+        private const val NOTIFICATION_ID_STATUS: Int = 16002
+        private const val TAG: String = "ConcordeVmService"
 
         const val ACTION_START: String = "com.concorde.os.host.action.START_VM_SERVICE"
         const val ACTION_STOP: String = "com.concorde.os.host.action.STOP_VM_SERVICE"

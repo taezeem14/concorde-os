@@ -33,17 +33,20 @@ class OtaAndSpoofTest {
 
         val wrong = "a".repeat(64)
         assertFalse(downloader.verifySha256(file, wrong))
+        assertFalse(downloader.verifySha256(file, "0".repeat(64)))
         assertFalse(downloader.verifySha256(file, "not-a-valid-hex-digest"))
         assertFalse(downloader.verifySha256(File(tempFolder.root, "missing.bin"), expected))
     }
 
     @Test
-    fun `fallback manifest contains 16_0_0_mach1 release`() {
+    fun `fallback manifest is marked fallback and rejects all-zero placeholder sha256`() {
         val manifest = OtaRomDownloader.builtInFallbackManifest()
+        assertTrue(manifest.isFallbackCatalog)
         assertEquals("16.0.0-mach1", manifest.latestVersion)
         val latest = manifest.resolveLatestRelease()
         assertEquals("16.0.0-mach1", latest?.version)
         assertEquals("arm64-v8a", latest?.architecture)
+        assertFalse(latest!!.hasValidSha256Format())
     }
 
     @Test

@@ -1,14 +1,23 @@
 package com.concorde.os.host.ui
 
+import android.content.ContentValues
 import android.content.Context
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.PixelCopy
 import android.view.SurfaceHolder
 import android.view.SurfaceView
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInHorizontally
@@ -16,22 +25,30 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.systemGestureExclusion
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.CameraAlt
@@ -51,9 +68,13 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -72,17 +93,19 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.concorde.os.design.components.FluidCloudPill
 import com.concorde.os.design.glass.OxygenGlassSurface
 import com.concorde.os.design.motion.fluidCloudSpring
+import com.concorde.os.design.motion.oxygenPressScale
 import com.concorde.os.design.theme.OxygenShapes
 import com.concorde.os.design.theme.OxygenTheme
 import com.concorde.os.design.theme.RedOneText
-import com.concorde.os.host.data.VmInstanceEntity
 import com.concorde.os.protocol.ConcordeControlMessage.TrinityTelemetryEvent
 import com.concorde.os.protocol.FluidAlertCategory
 import com.concorde.os.protocol.FluidCloudSnapshot
 import com.concorde.os.protocol.RootVerdict
+import java.io.IOException
 import java.util.Locale
 import kotlin.math.roundToInt
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun LiveVmViewportScreen(
     viewModel: ConcordeHostViewModel,
@@ -96,18 +119,16 @@ fun LiveVmViewportScreen(
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
     var controlsExpanded by remember { mutableStateOf(false) }
+    var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
 
     val fileDropLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
     ) { uri: Uri? ->
         if (uri != null && vm != null) {
-            runCatching {
-                val fileName = resolveUriDisplayName(context, uri) ?: "concorde-drop.bin"
-                val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
-                    ?: ByteArray(0)
-                viewModel.dropFileToGuestShare(vm.id, fileName, bytes)
-            }.onFailure { err ->
-                viewModel.showToast("File drop failed: ${err.message ?: "error"}", isError = true)
+            val fileName = resolveUriDisplayName(context, uri) ?: "concorde-drop.bin"
+            viewModel.dropFileToGuestShareStream(vm.id, fileName) {
+                context.contentResolver.openInputStream(uri)
+                    ?: throw IOException("Unable to open selected file stream")
             }
         }
     }
@@ -120,16 +141,20 @@ fun LiveVmViewportScreen(
             .fillMaxSize()
             .background(Color.Black),
     ) {
-        if (vm != null) {
-            // Edge-to-edge native SurfaceView with multi-touch & hardware key forwarding.
-            GuestSurfaceViewport(
-                vm = vm,
-                viewModel = viewModel,
-                modifier = Modifier.fillMaxSize(),
-            )
+        if (vm != null && (running || transitioning)) {
+            // Keyed per VM so switching instances cleanly re-binds SurfaceHolder & listeners.
+            key(vm.id) {
+                GuestSurfaceViewport(
+                    vm = vm,
+                    running = running || transitioning,
+                    viewModel = viewModel,
+                    onSurfaceViewReady = { surfaceViewRef = it },
+                    modifier = Modifier.fillMaxSize(),
+                )
+            }
         }
 
-        // Elegant OLED standby overlay when VM is stopped.
+        // Elegant OLED standby overlay when VM is stopped (blocks pointer pass-through!).
         if (vm == null || (!running && !transitioning)) {
             Box(
                 modifier = Modifier
@@ -141,11 +166,16 @@ fun LiveVmViewportScreen(
                                 Color(0xEE000000),
                             ),
                         ),
-                    ),
+                    )
+                    .pointerInput(Unit) {},
                 contentAlignment = Alignment.Center,
             ) {
                 Column(
-                    modifier = Modifier.padding(horizontal = 32.dp),
+                    modifier = Modifier
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(horizontal = 28.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
@@ -183,11 +213,19 @@ fun LiveVmViewportScreen(
 
                     Spacer(modifier = Modifier.height(6.dp))
 
-                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
                         if (vm != null) {
+                            val bootInteraction = remember { MutableInteractionSource() }
                             Button(
                                 onClick = { viewModel.bootInstance(vm.id, openViewport = true) },
+                                interactionSource = bootInteraction,
                                 shape = CircleShape,
+                                modifier = Modifier
+                                    .heightIn(min = 46.dp)
+                                    .oxygenPressScale(bootInteraction),
                                 colors = ButtonDefaults.buttonColors(
                                     containerColor = OxygenTheme.colors.signatureRed,
                                     contentColor = Color.White,
@@ -202,14 +240,23 @@ fun LiveVmViewportScreen(
                                 Text(
                                     text = "Boot ConcordeOS",
                                     style = OxygenTheme.typography.labelLarge,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
 
+                        val backInteraction = remember { MutableInteractionSource() }
                         Surface(
                             modifier = Modifier
+                                .heightIn(min = 46.dp)
+                                .oxygenPressScale(backInteraction)
                                 .clip(CircleShape)
-                                .clickable { viewModel.selectTab(HostTab.CONTROL_DECK) },
+                                .clickable(
+                                    interactionSource = backInteraction,
+                                    indication = null,
+                                    onClick = { viewModel.selectTab(HostTab.CONTROL_DECK) },
+                                ),
                             color = Color(0x28FFFFFF),
                             shape = CircleShape,
                         ) {
@@ -228,6 +275,8 @@ fun LiveVmViewportScreen(
                                     text = "Control Deck",
                                     style = OxygenTheme.typography.labelLarge,
                                     color = Color.White,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
                         }
@@ -236,19 +285,22 @@ fun LiveVmViewportScreen(
             }
         }
 
-        // Optional Trinity Engine FPS HUD overlay (top-left).
+        val incomingRoot = fluidCloud.primaryAlert?.takeIf { it.category == FluidAlertCategory.ROOT_PROMPT }
+
+        // Optional Trinity Engine FPS HUD overlay (auto-hides while Fluid Cloud is expanded or VM is stopped).
         AnimatedVisibility(
-            visible = fpsHudVisible && vm != null,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            visible = fpsHudVisible && vm != null && (running || transitioning) && !controlsExpanded && incomingRoot == null,
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(120)),
             modifier = Modifier
                 .align(Alignment.TopStart)
                 .statusBarsPadding()
+                .displayCutoutPadding()
                 .padding(top = 60.dp, start = 14.dp),
         ) {
             OxygenGlassSurface(
                 shape = RoundedCornerShape(14.dp),
-                blurRadius = 20.dp,
+                blurRadius = 0.dp,
                 glassColor = Color(0xCC0D0D11),
                 specularBorderColor = OxygenTheme.colors.trinityEmerald.copy(alpha = 0.45f),
                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
@@ -263,11 +315,15 @@ fun LiveVmViewportScreen(
                         tint = OxygenTheme.colors.trinityEmerald,
                         modifier = Modifier.size(14.dp),
                     )
-                    val fps = telemetry?.fps ?: vm?.fpsCap ?: 120
-                    val frameMs = telemetry?.frameTimeMs ?: (1000f / fps.coerceAtLeast(1))
+                    val fps = telemetry?.fps ?: 0
+                    val frameMs = telemetry?.frameTimeMs ?: 0f
                     val cpu = telemetry?.cpuPercent?.roundToInt() ?: 0
                     Text(
-                        text = String.format(Locale.US, "%d FPS • %.1fms • %d%%", fps, frameMs, cpu),
+                        text = if (fps > 0) {
+                            String.format(Locale.US, "%d FPS • %.1fms • %d%%", fps, frameMs, cpu)
+                        } else {
+                            String.format(Locale.US, "Attaching • %d%% CPU", cpu)
+                        },
                         style = OxygenTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
                         color = OxygenTheme.colors.trinityEmerald,
                     )
@@ -275,12 +331,32 @@ fun LiveVmViewportScreen(
             }
         }
 
+        // Outside-tap dismiss scrim for expanded Viewport controls / Smart Sidebar
+        if (controlsExpanded || (incomingRoot != null && fluidCloud.isExpanded)) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.25f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = {
+                            if (incomingRoot != null && fluidCloud.isExpanded) {
+                                viewModel.toggleFluidCloudExpanded()
+                            } else {
+                                controlsExpanded = false
+                            }
+                        },
+                    ),
+            )
+        }
+
         // Top-center Fluid Cloud expandable capsule (Root prompt preemption OR Viewport Hypervisor Controls).
-        val incomingRoot = fluidCloud.primaryAlert?.takeIf { it.category == FluidAlertCategory.ROOT_PROMPT }
         Box(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
+                .displayCutoutPadding()
                 .padding(top = 8.dp, start = 16.dp, end = 16.dp),
         ) {
             if (incomingRoot != null) {
@@ -295,9 +371,9 @@ fun LiveVmViewportScreen(
                             normalized.contains("deny") ->
                                 viewModel.respondToRootPrompt(incomingRoot.alertId, RootVerdict.DENY)
                             normalized.contains("always") ->
-                                viewModel.respondToRootPrompt(incomingRoot.alertId, RootVerdict.ALLOW_ALWAYS)
+                                viewModel.requestRootAuthDialog(incomingRoot, alwaysAllow = true)
                             else ->
-                                viewModel.requestRootAuthDialog(incomingRoot)
+                                viewModel.requestRootAuthDialog(incomingRoot, alwaysAllow = false)
                         }
                     },
                     onDismiss = { viewModel.dismissFluidCloudAlert(incomingRoot.alertId) },
@@ -305,115 +381,127 @@ fun LiveVmViewportScreen(
             } else {
                 FluidCloudPill(
                     title = vm?.name ?: "ConcordeOS",
-                    subtitle = if (running) "${telemetry?.fps ?: vm?.fpsCap ?: 120}Hz" else vm?.state ?: "Idle",
+                    subtitle = if (running) {
+                        val liveFps = telemetry?.fps ?: 0
+                        if (liveFps > 0) "${liveFps}Hz" else "Live"
+                    } else {
+                        vm?.state ?: "Idle"
+                    },
                     expanded = controlsExpanded,
                     onToggleExpand = { controlsExpanded = !controlsExpanded },
                     accentColor = if (running) OxygenTheme.colors.trinityEmerald else OxygenTheme.colors.signatureRed,
-                    livePulse = running,
+                    livePulse = running || transitioning,
                     expandedContent = {
                         if (vm != null) {
-                            Spacer(modifier = Modifier.height(2.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                CapsuleActionChip(
-                                    icon = Icons.Rounded.Save,
-                                    label = "Snapshot",
-                                    accent = OxygenTheme.colors.oxygenBlue,
-                                    onClick = {
-                                        controlsExpanded = false
-                                        viewModel.createSnapshot(vm.id, "Quick Viewport", "")
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                                CapsuleActionChip(
-                                    icon = Icons.Rounded.Security,
-                                    label = if (vm.rootEnabled) "Root ON" else "Root OFF",
-                                    accent = OxygenTheme.colors.signatureRed,
-                                    onClick = {
-                                        viewModel.setRootEnabled(
-                                            vmId = vm.id,
-                                            enabled = !vm.rootEnabled,
-                                            stealthUnmount = vm.stealthUnmount,
-                                        )
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                                CapsuleActionChip(
-                                    icon = Icons.Rounded.FolderZip,
-                                    label = "Drop File",
-                                    accent = OxygenTheme.colors.warningAmber,
-                                    onClick = {
-                                        controlsExpanded = false
-                                        fileDropLauncher.launch(arrayOf("*/*"))
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            ) {
-                                CapsuleActionChip(
-                                    icon = Icons.Rounded.Speed,
-                                    label = if (fpsHudVisible) "Hide HUD" else "Show HUD",
-                                    accent = OxygenTheme.colors.trinityEmerald,
-                                    onClick = viewModel::toggleFpsHud,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                CapsuleActionChip(
-                                    icon = Icons.Rounded.Security,
-                                    label = "Test su",
-                                    accent = OxygenTheme.colors.signatureRed,
-                                    onClick = {
-                                        controlsExpanded = false
-                                        viewModel.triggerSimulatedRootPrompt(vm.id)
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                                CapsuleActionChip(
-                                    icon = Icons.Rounded.PowerSettingsNew,
-                                    label = if (running) "Stop" else "Exit",
-                                    accent = OxygenTheme.colors.signatureRed,
-                                    onClick = {
-                                        controlsExpanded = false
-                                        if (running) {
-                                            viewModel.stopInstance(vm.id)
-                                        } else {
-                                            viewModel.selectTab(HostTab.CONTROL_DECK)
-                                        }
-                                    },
-                                    modifier = Modifier.weight(1f),
-                                )
-                            }
-
-                            Row(
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(CircleShape)
-                                    .background(Color(0x1FFFFFFF))
-                                    .clickable {
-                                        controlsExpanded = false
-                                        viewModel.selectTab(HostTab.CONTROL_DECK)
-                                    }
-                                    .padding(vertical = 8.dp),
-                                horizontalArrangement = Arrangement.Center,
-                                verticalAlignment = Alignment.CenterVertically,
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(16.dp),
-                                )
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = "Back to Control Deck",
-                                    style = OxygenTheme.typography.labelMedium,
-                                    color = Color.White,
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CapsuleActionChip(
+                                        icon = Icons.Rounded.Save,
+                                        label = "Snapshot",
+                                        accent = OxygenTheme.colors.oxygenBlue,
+                                        onClick = {
+                                            controlsExpanded = false
+                                            viewModel.createSnapshot(vm.id, "Quick Viewport", "")
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    CapsuleActionChip(
+                                        icon = Icons.Rounded.Security,
+                                        label = if (vm.rootEnabled) "Root ON" else "Root OFF",
+                                        accent = OxygenTheme.colors.signatureRed,
+                                        onClick = {
+                                            viewModel.setRootEnabled(
+                                                vmId = vm.id,
+                                                enabled = !vm.rootEnabled,
+                                                stealthUnmount = vm.stealthUnmount,
+                                            )
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    CapsuleActionChip(
+                                        icon = Icons.Rounded.FolderZip,
+                                        label = "Drop File",
+                                        accent = OxygenTheme.colors.warningAmber,
+                                        onClick = {
+                                            controlsExpanded = false
+                                            fileDropLauncher.launch(arrayOf("*/*"))
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                ) {
+                                    CapsuleActionChip(
+                                        icon = Icons.Rounded.Speed,
+                                        label = if (fpsHudVisible) "Hide HUD" else "Show HUD",
+                                        accent = OxygenTheme.colors.trinityEmerald,
+                                        onClick = viewModel::toggleFpsHud,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    CapsuleActionChip(
+                                        icon = Icons.Rounded.Security,
+                                        label = "Test su",
+                                        accent = OxygenTheme.colors.signatureRed,
+                                        onClick = {
+                                            controlsExpanded = false
+                                            viewModel.triggerSimulatedRootPrompt(vm.id)
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    CapsuleActionChip(
+                                        icon = Icons.Rounded.PowerSettingsNew,
+                                        label = if (running) "Stop" else "Exit",
+                                        accent = OxygenTheme.colors.signatureRed,
+                                        onClick = {
+                                            controlsExpanded = false
+                                            if (running) {
+                                                viewModel.requestStopConfirmation(vm.id)
+                                            } else {
+                                                viewModel.selectTab(HostTab.CONTROL_DECK)
+                                            }
+                                        },
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                }
+
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 40.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0x1FFFFFFF))
+                                        .clickable {
+                                            controlsExpanded = false
+                                            viewModel.selectTab(HostTab.CONTROL_DECK)
+                                        }
+                                        .padding(vertical = 8.dp),
+                                    horizontalArrangement = Arrangement.Center,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Back to Control Deck",
+                                        style = OxygenTheme.typography.labelMedium,
+                                        color = Color.White,
+                                    )
+                                }
                             }
                         }
                     },
@@ -421,19 +509,21 @@ fun LiveVmViewportScreen(
             }
         }
 
-        // Edge-anchored OxygenOS Smart Sidebar pull-out handle tab (right edge).
+        // Edge-anchored OxygenOS Smart Sidebar pull-out handle tab (with systemGestureExclusion!).
         AnimatedVisibility(
             visible = !smartSidebarOpen,
-            enter = fadeIn(),
-            exit = fadeOut(),
+            enter = fadeIn(tween(150)),
+            exit = fadeOut(tween(120)),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
+                .displayCutoutPadding()
                 .padding(end = 2.dp),
         ) {
             Box(
                 modifier = Modifier
-                    .width(22.dp)
-                    .height(92.dp)
+                    .width(28.dp)
+                    .height(96.dp)
+                    .systemGestureExclusion()
                     .pointerInput(Unit) {
                         detectHorizontalDragGestures { _, dragAmount ->
                             if (dragAmount < -12f) {
@@ -449,30 +539,49 @@ fun LiveVmViewportScreen(
                         .width(5.dp)
                         .height(68.dp)
                         .clip(CircleShape)
-                        .background(Color(0x99FFFFFF)),
+                        .background(Color(0xAAFFFFFF)),
                 )
             }
+        }
+
+        // Outside-tap dismiss scrim for Smart Sidebar so taps don't leak into guest VM.
+        if (smartSidebarOpen) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.28f))
+                    .clickable(
+                        interactionSource = remember { MutableInteractionSource() },
+                        indication = null,
+                        onClick = { viewModel.setSmartSidebarOpen(false) },
+                    ),
+            )
         }
 
         // Frosted Glass OxygenOS Smart Sidebar Drawer.
         AnimatedVisibility(
             visible = smartSidebarOpen,
-            enter = slideInHorizontally(animationSpec = fluidCloudSpring()) { it } + fadeIn(),
-            exit = slideOutHorizontally(animationSpec = fluidCloudSpring()) { it } + fadeOut(),
+            enter = slideInHorizontally(animationSpec = fluidCloudSpring()) { it } + fadeIn(tween(160)),
+            exit = slideOutHorizontally(animationSpec = fluidCloudSpring()) { it } + fadeOut(tween(120)),
             modifier = Modifier
                 .align(Alignment.CenterEnd)
+                .statusBarsPadding()
                 .navigationBarsPadding()
-                .padding(end = 12.dp),
+                .displayCutoutPadding()
+                .padding(end = 12.dp, top = 16.dp, bottom = 16.dp),
         ) {
             OxygenGlassSurface(
-                modifier = Modifier.width(214.dp),
+                modifier = Modifier.width(228.dp),
                 shape = OxygenShapes.bentoShape,
-                blurRadius = 28.dp,
-                glassColor = Color(0xD8151519),
+                blurRadius = 0.dp,
+                glassColor = Color(0xE6151519),
                 specularBorderColor = Color(0x33FFFFFF),
                 contentPadding = PaddingValues(14.dp),
             ) {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -482,15 +591,24 @@ fun LiveVmViewportScreen(
                             text = "Smart Sidebar",
                             style = OxygenTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
                             color = Color(0xFFF5F5F7),
+                            modifier = Modifier.weight(1f),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        Icon(
-                            imageVector = Icons.Rounded.Close,
-                            contentDescription = "Close Sidebar",
-                            tint = Color(0xFFB8B8C2),
+                        Box(
                             modifier = Modifier
-                                .size(18.dp)
+                                .size(40.dp)
+                                .clip(CircleShape)
                                 .clickable { viewModel.setSmartSidebarOpen(false) },
-                        )
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Close Sidebar",
+                                tint = Color(0xFFB8B8C2),
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
 
                     SidebarActionRow(
@@ -527,13 +645,18 @@ fun LiveVmViewportScreen(
                     SidebarActionRow(
                         icon = Icons.Rounded.CameraAlt,
                         title = "Capture Frame",
-                        subtitle = "Screenshot notice",
+                        subtitle = if (running) "Save PNG via PixelCopy" else "Boot VM first",
                         accent = OxygenTheme.colors.warningAmber,
                         onClick = {
                             viewModel.setSmartSidebarOpen(false)
-                            viewModel.showToast(
-                                "Viewport frame capture queued for ${vm?.name ?: "ConcordeOS"}",
-                            )
+                            val targetView = surfaceViewRef
+                            if (!running || targetView == null || targetView.width <= 0 || targetView.height <= 0) {
+                                viewModel.showToast("Start the VM viewport before capturing", isError = true)
+                            } else {
+                                captureSurfaceFrame(context, targetView, vm?.name ?: "ConcordeOS") { ok, msg ->
+                                    viewModel.showToast(msg, isError = !ok)
+                                }
+                            }
                         },
                     )
 
@@ -564,11 +687,28 @@ fun LiveVmViewportScreen(
 @Composable
 private fun GuestSurfaceViewport(
     vm: VmInstanceEntity,
+    running: Boolean,
     viewModel: ConcordeHostViewModel,
+    onSurfaceViewReady: (SurfaceView?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val currentVm by rememberUpdatedState(vm)
+    val currentRunning by rememberUpdatedState(running)
+    var activeHolder by remember { mutableStateOf<SurfaceHolder?>(null) }
+    var surfaceW by remember { mutableIntStateOf(0) }
+    var surfaceH by remember { mutableIntStateOf(0) }
+
+    // Re-attach cleanly whenever running state or guest resolution/DPI changes.
+    LaunchedEffect(vm.id, running, vm.resolutionWidth, vm.resolutionHeight, vm.dpi, surfaceW, surfaceH) {
+        val holder = activeHolder
+        if (running && holder != null && holder.surface?.isValid == true && surfaceW > 0 && surfaceH > 0) {
+            viewModel.attachGuestSurface(vm.id, holder.surface, surfaceW, surfaceH, vm.dpi)
+        }
+    }
+
     DisposableEffect(vm.id) {
         onDispose {
+            onSurfaceViewReady(null)
             viewModel.detachGuestSurface(vm.id)
         }
     }
@@ -579,14 +719,13 @@ private fun GuestSurfaceViewport(
             SurfaceView(context).apply {
                 isFocusable = true
                 isFocusableInTouchMode = true
-                keepScreenOn = true
+                keepScreenOn = running
                 requestFocus()
+                onSurfaceViewReady(this)
 
                 holder.addCallback(object : SurfaceHolder.Callback {
                     override fun surfaceCreated(holder: SurfaceHolder) {
-                        val width = holder.surfaceFrame.width().takeIf { it > 0 } ?: vm.resolutionWidth
-                        val height = holder.surfaceFrame.height().takeIf { it > 0 } ?: vm.resolutionHeight
-                        viewModel.attachGuestSurface(vm.id, holder.surface, width, height, vm.dpi)
+                        activeHolder = holder
                     }
 
                     override fun surfaceChanged(
@@ -595,26 +734,48 @@ private fun GuestSurfaceViewport(
                         width: Int,
                         height: Int,
                     ) {
-                        viewModel.attachGuestSurface(vm.id, holder.surface, width, height, vm.dpi)
+                        activeHolder = holder
+                        surfaceW = width
+                        surfaceH = height
+                        if (currentRunning && width > 0 && height > 0) {
+                            viewModel.attachGuestSurface(
+                                currentVm.id,
+                                holder.surface,
+                                width,
+                                height,
+                                currentVm.dpi,
+                            )
+                        }
                     }
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
-                        viewModel.detachGuestSurface(vm.id)
+                        if (activeHolder === holder) {
+                            activeHolder = null
+                        }
+                        surfaceW = 0
+                        surfaceH = 0
+                        viewModel.detachGuestSurface(currentVm.id)
                     }
                 })
 
                 setOnTouchListener { view, event ->
+                    if (!currentRunning) return@setOnTouchListener false
                     val actionMasked = event.actionMasked
                     val eventTimeNs = event.eventTime * 1_000_000L
+                    val scaleX = if (view.width > 0) currentVm.resolutionWidth.toFloat() / view.width.toFloat() else 1f
+                    val scaleY = if (view.height > 0) currentVm.resolutionHeight.toFloat() / view.height.toFloat() else 1f
+
                     when (actionMasked) {
-                        MotionEvent.ACTION_MOVE -> {
+                        MotionEvent.ACTION_MOVE,
+                        MotionEvent.ACTION_CANCEL,
+                        -> {
                             for (i in 0 until event.pointerCount) {
                                 viewModel.forwardTouch(
-                                    vmId = vm.id,
-                                    action = MotionEvent.ACTION_MOVE,
+                                    vmId = currentVm.id,
+                                    action = actionMasked,
                                     pointerId = event.getPointerId(i),
-                                    x = event.getX(i),
-                                    y = event.getY(i),
+                                    x = event.getX(i) * scaleX,
+                                    y = event.getY(i) * scaleY,
                                     pressure = event.getPressure(i),
                                     eventTimeNs = eventTimeNs,
                                 )
@@ -626,11 +787,11 @@ private fun GuestSurfaceViewport(
                         -> {
                             val idx = event.actionIndex
                             viewModel.forwardTouch(
-                                vmId = vm.id,
+                                vmId = currentVm.id,
                                 action = actionMasked,
                                 pointerId = event.getPointerId(idx),
-                                x = event.getX(idx),
-                                y = event.getY(idx),
+                                x = event.getX(idx) * scaleX,
+                                y = event.getY(idx) * scaleY,
                                 pressure = event.getPressure(idx),
                                 eventTimeNs = eventTimeNs,
                             )
@@ -638,15 +799,14 @@ private fun GuestSurfaceViewport(
 
                         MotionEvent.ACTION_DOWN,
                         MotionEvent.ACTION_UP,
-                        MotionEvent.ACTION_CANCEL,
                         -> {
                             if (event.pointerCount > 0) {
                                 viewModel.forwardTouch(
-                                    vmId = vm.id,
+                                    vmId = currentVm.id,
                                     action = actionMasked,
                                     pointerId = event.getPointerId(0),
-                                    x = event.getX(0),
-                                    y = event.getY(0),
+                                    x = event.getX(0) * scaleX,
+                                    y = event.getY(0) * scaleY,
                                     pressure = event.getPressure(0),
                                     eventTimeNs = eventTimeNs,
                                 )
@@ -660,21 +820,88 @@ private fun GuestSurfaceViewport(
                 }
 
                 setOnKeyListener { _, keyCode, keyEvent ->
-                    viewModel.forwardKey(
-                        vmId = vm.id,
-                        action = keyEvent.action,
-                        keyCode = keyCode,
-                        metaState = keyEvent.metaState,
-                        eventTimeNs = keyEvent.eventTime * 1_000_000L,
-                    )
-                    true
+                    if (!currentRunning) return@setOnKeyListener false
+                    // Let host handle volume, back, and power keys natively.
+                    when (keyCode) {
+                        KeyEvent.KEYCODE_BACK,
+                        KeyEvent.KEYCODE_VOLUME_UP,
+                        KeyEvent.KEYCODE_VOLUME_DOWN,
+                        KeyEvent.KEYCODE_VOLUME_MUTE,
+                        KeyEvent.KEYCODE_POWER,
+                        -> false
+                        else -> {
+                            viewModel.forwardKey(
+                                vmId = currentVm.id,
+                                action = keyEvent.action,
+                                keyCode = keyCode,
+                                metaState = keyEvent.metaState,
+                                eventTimeNs = keyEvent.eventTime * 1_000_000L,
+                            )
+                            true
+                        }
+                    }
                 }
             }
         },
         update = { surfaceView ->
             surfaceView.tag = vm.id
+            surfaceView.keepScreenOn = running
         },
     )
+}
+
+private fun captureSurfaceFrame(
+    context: Context,
+    surfaceView: SurfaceView,
+    vmName: String,
+    onResult: (Boolean, String) -> Unit,
+) {
+    val w = surfaceView.width
+    val h = surfaceView.height
+    if (w <= 0 || h <= 0) {
+        onResult(false, "Surface not ready for capture")
+        return
+    }
+    val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+    val handler = Handler(Looper.getMainLooper())
+    try {
+        PixelCopy.request(
+            surfaceView,
+            bitmap,
+            { copyResult ->
+                if (copyResult != PixelCopy.SUCCESS) {
+                    bitmap.recycle()
+                    onResult(false, "Capture failed (PixelCopy code $copyResult)")
+                    return@request
+                }
+                val fileName = "ConcordeOS_${System.currentTimeMillis()}.png"
+                val saved = runCatching {
+                    val values = ContentValues().apply {
+                        put(MediaStore.Images.Media.DISPLAY_NAME, fileName)
+                        put(MediaStore.Images.Media.MIME_TYPE, "image/png")
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ConcordeOS")
+                        }
+                    }
+                    val uri = context.contentResolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                        ?: throw IOException("MediaStore insert failed")
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                    } ?: throw IOException("Unable to open image stream")
+                }.isSuccess
+                bitmap.recycle()
+                if (saved) {
+                    onResult(true, "Saved $fileName from $vmName")
+                } else {
+                    onResult(false, "Could not save screenshot (storage unavailable)")
+                }
+            },
+            handler,
+        )
+    } catch (e: Exception) {
+        bitmap.recycle()
+        onResult(false, e.message ?: "Screenshot failed")
+    }
 }
 
 @Composable
@@ -685,14 +912,17 @@ private fun CapsuleActionChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Column(
         modifier = modifier
+            .heightIn(min = 48.dp)
+            .oxygenPressScale(interaction, pressedScale = 0.93f)
             .clip(RoundedCornerShape(14.dp))
             .background(accent.copy(alpha = 0.16f))
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(vertical = 8.dp, horizontal = 6.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
-        verticalArrangement = Arrangement.spacedBy(4.dp),
+        verticalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterVertically),
     ) {
         Icon(
             imageVector = icon,
@@ -718,12 +948,15 @@ private fun SidebarActionRow(
     accent: Color,
     onClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .oxygenPressScale(interaction, pressedScale = 0.95f)
             .clip(RoundedCornerShape(14.dp))
             .background(Color(0x16FFFFFF))
-            .clickable(onClick = onClick)
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick)
             .padding(horizontal = 10.dp, vertical = 9.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp),

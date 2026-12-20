@@ -1,6 +1,7 @@
 package com.concorde.os.host.data
 
 import com.concorde.os.protocol.RomManifest
+import com.concorde.os.protocol.RomReleaseEntry
 
 /**
  * State machine emitted by the OTA ROM Hub ("System Update") pipeline.
@@ -14,6 +15,7 @@ sealed interface OtaDownloadState {
 
     data class ManifestReady(
         val manifest: RomManifest,
+        val isFallbackCatalog: Boolean = false,
     ) : OtaDownloadState
 
     data class Downloading(
@@ -40,5 +42,6 @@ sealed interface OtaDownloadState {
 
     data class Error(
         val reason: String,
+        val retryRelease: RomReleaseEntry? = null,
     ) : OtaDownloadState
 }

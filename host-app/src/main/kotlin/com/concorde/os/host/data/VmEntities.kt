@@ -30,6 +30,8 @@ data class VmInstanceEntity(
     val state: String = "STOPPED",
     val uptimeSeconds: Long = 0L,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val bootTimestampMs: Long = 0L,
+    val installedRootfsPath: String = "",
 )
 
 /**

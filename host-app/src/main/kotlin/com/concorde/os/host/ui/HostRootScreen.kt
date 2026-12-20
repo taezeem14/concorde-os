@@ -1,8 +1,11 @@
 package com.concorde.os.host.ui
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -16,31 +19,39 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Dashboard
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderZip
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,12 +59,14 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -65,10 +78,12 @@ import com.concorde.os.design.components.FluidCloudPill
 import com.concorde.os.design.glass.OxygenGlassSurface
 import com.concorde.os.design.motion.RefractiveRingUnlock
 import com.concorde.os.design.motion.fluidCloudSpring
+import com.concorde.os.design.motion.oxygenPressScale
 import com.concorde.os.design.motion.snappySpring
 import com.concorde.os.design.theme.OxygenShapes
 import com.concorde.os.design.theme.OxygenTheme
 import com.concorde.os.design.theme.RedOneText
+import com.concorde.os.design.theme.oxygenSemanticText
 import com.concorde.os.protocol.ConcordeControlMessage.FluidCloudEvent
 import com.concorde.os.protocol.FluidAlertCategory
 import com.concorde.os.protocol.RootVerdict
@@ -89,12 +104,29 @@ fun HostRootScreen(
         instances.firstOrNull { it.id == uiState.selectedVmId } ?: instances.firstOrNull()
     }
 
-    // Auto-dismiss transient feedback toast pill after 3.2 seconds.
-    LaunchedEffect(uiState.toastMessage) {
-        if (uiState.toastMessage != null) {
-            delay(3_200L)
-            viewModel.clearToast()
+    // Priority BackHandler so Back collapses overlays or returns to Control Deck instead of exiting app.
+    BackHandler(
+        enabled = uiState.smartSidebarOpen ||
+            fluidCloud.isExpanded ||
+            uiState.activeTab != HostTab.CONTROL_DECK,
+    ) {
+        when {
+            uiState.smartSidebarOpen -> viewModel.setSmartSidebarOpen(false)
+            fluidCloud.isExpanded -> viewModel.toggleFluidCloudExpanded()
+            uiState.activeTab != HostTab.CONTROL_DECK -> viewModel.selectTab(HostTab.CONTROL_DECK)
         }
+    }
+
+    // Remember last non-null toast so exit animation never flashes an empty green pill.
+    var lastToast by remember { mutableStateOf<ToastBannerState?>(null) }
+    if (uiState.toast != null) {
+        lastToast = uiState.toast
+    }
+
+    LaunchedEffect(uiState.toast?.id) {
+        val activeToast = uiState.toast ?: return@LaunchedEffect
+        delay(3_200L)
+        viewModel.clearToast(expectedId = activeToast.id)
     }
 
     Box(
@@ -105,10 +137,16 @@ fun HostRootScreen(
         AnimatedContent(
             targetState = uiState.activeTab,
             transitionSpec = {
-                (fadeIn(tween(180)) + scaleIn(initialScale = 0.985f, animationSpec = snappySpring()))
-                    .togetherWith(
-                        fadeOut(tween(140)) + scaleOut(targetScale = 0.985f, animationSpec = snappySpring()),
-                    )
+                val involvesViewport = targetState == HostTab.VIEWPORT || initialState == HostTab.VIEWPORT
+                if (involvesViewport) {
+                    // Never apply scale transform to a native SurfaceView plane (avoids cutout/hole artifacts).
+                    fadeIn(tween(180)) togetherWith fadeOut(tween(140))
+                } else {
+                    (fadeIn(tween(180)) + scaleIn(initialScale = 0.985f, animationSpec = snappySpring()))
+                        .togetherWith(
+                            fadeOut(tween(140)) + scaleOut(targetScale = 0.985f, animationSpec = snappySpring()),
+                        )
+                }
             },
             label = "ConcordeHostTabContent",
             modifier = Modifier.fillMaxSize(),
@@ -150,10 +188,26 @@ fun HostRootScreen(
         // Top-center floating Fluid Cloud live capsule (non-viewport tabs; Viewport hosts its own action capsule).
         if (uiState.activeTab != HostTab.VIEWPORT && fluidCloud.primaryAlert != null) {
             val primary = fluidCloud.primaryAlert!!
+
+            // Outside-tap scrim collapses expanded Fluid Cloud so underlying headers aren't accidentally tapped.
+            if (fluidCloud.isExpanded) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.22f))
+                        .clickable(
+                            interactionSource = remember { MutableInteractionSource() },
+                            indication = null,
+                            onClick = { viewModel.toggleFluidCloudExpanded() },
+                        ),
+                )
+            }
+
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .statusBarsPadding()
+                    .displayCutoutPadding()
                     .padding(top = 8.dp, start = 16.dp, end = 16.dp),
             ) {
                 HostFluidCloudCapsule(
@@ -173,7 +227,7 @@ fun HostRootScreen(
             }
         }
 
-        // Frosted Gaussian-blur floating bottom navigation dock.
+        // Frosted Gaussian-blur floating bottom navigation dock with sliding active indicator.
         AnimatedVisibility(
             visible = uiState.activeTab != HostTab.VIEWPORT,
             enter = slideInVertically(animationSpec = fluidCloudSpring()) { it } + fadeIn(tween(180)),
@@ -181,6 +235,7 @@ fun HostRootScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .displayCutoutPadding()
                 .padding(horizontal = 20.dp, vertical = 14.dp),
         ) {
             OxygenFloatingNavDock(
@@ -191,20 +246,23 @@ fun HostRootScreen(
 
         // Floating toast feedback pill above dock (or above bottom edge in Viewport).
         AnimatedVisibility(
-            visible = uiState.toastMessage != null,
+            visible = uiState.toast != null,
             enter = slideInVertically(animationSpec = snappySpring()) { it / 2 } + fadeIn(tween(160)),
             exit = slideOutVertically(animationSpec = snappySpring()) { it / 2 } + fadeOut(tween(120)),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
+                .displayCutoutPadding()
                 .padding(
                     start = 20.dp,
                     end = 20.dp,
                     bottom = if (uiState.activeTab == HostTab.VIEWPORT) 24.dp else 92.dp,
                 ),
         ) {
-            val message = uiState.toastMessage.orEmpty()
-            val accent = if (uiState.toastIsError) {
+            val activeToast = lastToast
+            val message = activeToast?.message.orEmpty()
+            val isError = activeToast?.isError == true
+            val accent = if (isError) {
                 OxygenTheme.colors.signatureRed
             } else {
                 OxygenTheme.colors.trinityEmerald
@@ -215,14 +273,14 @@ fun HostRootScreen(
                 glassColor = Color(0xE816161B),
                 specularBorderColor = accent.copy(alpha = 0.45f),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 10.dp),
-                modifier = Modifier.clickable { viewModel.clearToast() },
+                onClick = { viewModel.clearToast() },
             ) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     Icon(
-                        imageVector = if (uiState.toastIsError) {
+                        imageVector = if (isError) {
                             Icons.Rounded.ErrorOutline
                         } else {
                             Icons.Rounded.CheckCircle
@@ -242,14 +300,52 @@ fun HostRootScreen(
             }
         }
 
-        // Refractive Ring Unlock dialog for approving concorde-sud root prompts.
+        // Refractive Ring Unlock dialog for approving concorde-sud root prompts (gates both Once & Always!).
         uiState.pendingRootAuthAlert?.let { alert ->
             RootPromptRefractiveDialog(
                 alert = alert,
+                alwaysAllowMode = uiState.pendingRootAlwaysAllow,
                 onAllowOnce = { viewModel.respondToRootPrompt(alert.alertId, RootVerdict.ALLOW_ONCE) },
                 onAllowAlways = { viewModel.respondToRootPrompt(alert.alertId, RootVerdict.ALLOW_ALWAYS) },
                 onDeny = { viewModel.respondToRootPrompt(alert.alertId, RootVerdict.DENY) },
                 onDismiss = viewModel::dismissRootAuthDialog,
+            )
+        }
+
+        // Confirmation dialog before stopping any running VM instance.
+        uiState.pendingStopVmId?.let { stopVmId ->
+            val vmName = instances.firstOrNull { it.id == stopVmId }?.name ?: "ConcordeOS VM"
+            AlertDialog(
+                onDismissRequest = viewModel::dismissStopConfirmation,
+                containerColor = OxygenTheme.colors.elevatedCard,
+                title = {
+                    Text(
+                        text = "Stop $vmName?",
+                        style = OxygenTheme.typography.titleLarge,
+                        color = OxygenTheme.colors.textPrimary,
+                    )
+                },
+                text = {
+                    Text(
+                        text = "Active guest processes inside this container will be shut down cleanly. Unsaved guest work may be lost.",
+                        style = OxygenTheme.typography.bodyMedium,
+                        color = OxygenTheme.colors.textSecondary,
+                    )
+                },
+                confirmButton = {
+                    TextButton(onClick = { viewModel.stopInstance(stopVmId, force = false) }) {
+                        Text(
+                            text = "Stop VM",
+                            color = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark),
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                },
+                dismissButton = {
+                    TextButton(onClick = viewModel::dismissStopConfirmation) {
+                        Text(text = "Cancel", color = OxygenTheme.colors.textSecondary)
+                    }
+                },
             )
         }
     }
@@ -284,6 +380,7 @@ internal fun HostFluidCloudCapsule(
         emptyList()
     }
 
+    val hasExplicitDismiss = resolvedActions.any { it.equals("Dismiss", ignoreCase = true) }
     FluidCloudPill(
         title = alert.title,
         subtitle = if (!expanded && overflowCount > 0) {
@@ -300,7 +397,7 @@ internal fun HostFluidCloudCapsule(
         actions = resolvedActions,
         onActionClick = onActionClick,
         modifier = modifier,
-        expandedContent = if (alert.category != FluidAlertCategory.ROOT_PROMPT) {
+        expandedContent = if (alert.category != FluidAlertCategory.ROOT_PROMPT && !hasExplicitDismiss) {
             {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -361,18 +458,21 @@ private fun handleFluidCloudAction(
                 viewModel.respondToRootPrompt(alert.alertId, RootVerdict.DENY)
 
             normalized.contains("always") ->
-                viewModel.respondToRootPrompt(alert.alertId, RootVerdict.ALLOW_ALWAYS)
+                viewModel.requestRootAuthDialog(alert, alwaysAllow = true)
 
             else ->
-                viewModel.requestRootAuthDialog(alert)
+                viewModel.requestRootAuthDialog(alert, alwaysAllow = false)
         }
 
         FluidAlertCategory.OTA_DOWNLOAD -> viewModel.selectTab(HostTab.ROM_HUB)
         FluidAlertCategory.VM_STATUS -> {
+            val targetVmId = alert.alertId.removePrefix("vm-status-").takeIf {
+                alert.alertId.startsWith("vm-status-") && it.isNotBlank()
+            } ?: viewModel.resolveActiveVm()?.id ?: return
             if (normalized.contains("stop")) {
-                viewModel.resolveActiveVm()?.let { viewModel.stopInstance(it.id) }
+                viewModel.requestStopConfirmation(targetVmId)
             } else {
-                viewModel.resolveActiveVm()?.let { viewModel.openViewportFor(it.id) }
+                viewModel.openViewportFor(targetVmId)
             }
         }
 
@@ -394,71 +494,97 @@ private fun OxygenFloatingNavDock(
             Triple(HostTab.SETTINGS, "Settings", Icons.Rounded.Tune),
         )
     }
+    val activeIndex = dockItems.indexOfFirst { it.first == activeTab }.coerceAtLeast(0)
 
     OxygenGlassSurface(
         modifier = modifier.fillMaxWidth(),
         shape = CircleShape,
         blurRadius = 30.dp,
-        glassColor = OxygenTheme.colors.frostedGlass,
+        glassColor = if (OxygenTheme.colors.isDark) Color(0xD818181D) else Color(0xECFFFFFF),
         specularBorderColor = OxygenTheme.colors.glassSpecularBorder,
-        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
     ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            dockItems.forEach { (tab, label, icon) ->
-                val selected = tab == activeTab
-                val pillColor by animateColorAsState(
-                    targetValue = if (selected) {
-                        OxygenTheme.colors.signatureRed.copy(alpha = if (OxygenTheme.colors.isDark) 0.22f else 0.14f)
-                    } else {
-                        Color.Transparent
-                    },
-                    animationSpec = snappySpring(),
-                    label = "DockPillBg",
-                )
-                val contentColor by animateColorAsState(
-                    targetValue = if (selected) {
-                        OxygenTheme.colors.signatureRed
-                    } else {
-                        OxygenTheme.colors.textSecondary
-                    },
-                    animationSpec = snappySpring(),
-                    label = "DockItemColor",
-                )
+        BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+            val itemWidth = maxWidth / dockItems.size
+            val indicatorOffset by animateDpAsState(
+                targetValue = itemWidth * activeIndex,
+                animationSpec = snappySpring(),
+                label = "DockSlidingIndicator",
+            )
 
-                val interactionSource = remember { MutableInteractionSource() }
-                Column(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(CircleShape)
-                        .background(pillColor)
-                        .clickable(
-                            interactionSource = interactionSource,
-                            indication = null,
-                            onClick = { onSelectTab(tab) },
-                        )
-                        .padding(vertical = 8.dp, horizontal = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    Icon(
-                        imageVector = icon,
-                        contentDescription = label,
-                        tint = contentColor,
-                        modifier = Modifier.size(21.dp),
-                    )
-                    Text(
-                        text = label,
-                        style = OxygenTheme.typography.labelSmall.copy(
-                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            // Gliding OxygenOS 16 active pill indicator behind the selected destination.
+            Box(
+                modifier = Modifier
+                    .offset(x = indicatorOffset)
+                    .width(itemWidth)
+                    .height(52.dp)
+                    .padding(horizontal = 2.dp)
+                    .clip(CircleShape)
+                    .background(
+                        OxygenTheme.colors.signatureRed.copy(
+                            alpha = if (OxygenTheme.colors.isDark) 0.22f else 0.13f,
                         ),
-                        color = contentColor,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                    ),
+            )
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                dockItems.forEach { (tab, label, icon) ->
+                    val selected = tab == activeTab
+                    val contentColor by animateColorAsState(
+                        targetValue = if (selected) {
+                            oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark)
+                        } else {
+                            OxygenTheme.colors.textSecondary
+                        },
+                        animationSpec = snappySpring(),
+                        label = "DockItemColor",
                     )
+                    val iconScale by animateFloatAsState(
+                        targetValue = if (selected) 1.08f else 0.96f,
+                        animationSpec = snappySpring(),
+                        label = "DockIconBounce",
+                    )
+
+                    val interactionSource = remember { MutableInteractionSource() }
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(52.dp)
+                            .oxygenPressScale(interactionSource, pressedScale = 0.92f)
+                            .clip(CircleShape)
+                            .clickable(
+                                interactionSource = interactionSource,
+                                indication = null,
+                                onClick = { onSelectTab(tab) },
+                            ),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                    ) {
+                        Icon(
+                            imageVector = icon,
+                            contentDescription = label,
+                            tint = contentColor,
+                            modifier = Modifier
+                                .size(21.dp)
+                                .graphicsLayer {
+                                    scaleX = iconScale
+                                    scaleY = iconScale
+                                },
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = label,
+                            style = OxygenTheme.typography.labelSmall.copy(
+                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                            ),
+                            color = contentColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }
@@ -468,6 +594,7 @@ private fun OxygenFloatingNavDock(
 @Composable
 internal fun RootPromptRefractiveDialog(
     alert: FluidCloudEvent,
+    alwaysAllowMode: Boolean = false,
     onAllowOnce: () -> Unit,
     onAllowAlways: () -> Unit,
     onDeny: () -> Unit,
@@ -479,16 +606,20 @@ internal fun RootPromptRefractiveDialog(
     ) {
         OxygenGlassSurface(
             modifier = Modifier
+                .widthIn(max = 420.dp)
                 .fillMaxWidth()
-                .padding(horizontal = 24.dp),
+                .padding(horizontal = 24.dp)
+                .imePadding(),
             shape = OxygenShapes.bentoShape,
             blurRadius = 32.dp,
-            glassColor = if (OxygenTheme.colors.isDark) Color(0xF0141418) else Color(0xF5FFFFFF),
+            glassColor = if (OxygenTheme.colors.isDark) Color(0xF0141418) else Color(0xF8FFFFFF),
             specularBorderColor = OxygenTheme.colors.signatureRed.copy(alpha = 0.45f),
             contentPadding = PaddingValues(24.dp),
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Box(
@@ -525,8 +656,12 @@ internal fun RootPromptRefractiveDialog(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 RefractiveRingUnlock(
-                    onUnlocked = onAllowOnce,
-                    label = "Hold to Grant Root (Once)",
+                    onUnlocked = if (alwaysAllowMode) onAllowAlways else onAllowOnce,
+                    label = if (alwaysAllowMode) {
+                        "Hold to Always Grant Root"
+                    } else {
+                        "Hold to Grant Root (Once)"
+                    },
                     holdDurationMs = 760,
                     accentColor = OxygenTheme.colors.signatureRed,
                     sensorSize = 84.dp,
@@ -561,7 +696,7 @@ internal fun RootPromptRefractiveDialog(
                         modifier = Modifier
                             .weight(1f)
                             .clip(CircleShape)
-                            .clickable(onClick = onAllowAlways),
+                            .clickable(onClick = if (alwaysAllowMode) onAllowOnce else onAllowAlways),
                         color = OxygenTheme.colors.signatureRed.copy(alpha = 0.16f),
                         shape = CircleShape,
                     ) {
@@ -570,9 +705,11 @@ internal fun RootPromptRefractiveDialog(
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = "Always Allow",
+                                text = if (alwaysAllowMode) "Allow Once" else "Always Allow",
                                 style = OxygenTheme.typography.labelLarge,
-                                color = OxygenTheme.colors.signatureRed,
+                                color = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }

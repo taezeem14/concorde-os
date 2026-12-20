@@ -16,6 +16,10 @@ import java.io.InputStream
 import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.LinkOption
+import java.nio.file.Paths
+import java.nio.file.StandardCopyOption
+import java.nio.file.attribute.PosixFilePermission
+import java.util.UUID
 
 /**
  * Raised when an archive entry attempts Tar-Slip path traversal, absolute path escape,
@@ -83,11 +87,17 @@ class TarZstArchiveExtractor {
 
                         entry.isSymbolicLink -> {
                             target.parentFile?.mkdirs()
+                            ensureNoParentSymlinkEscape(canonicalRoot, target)
+                            val safeRelativeTarget = resolveSafeLinkTarget(
+                                destinationRoot = canonicalRoot,
+                                entryName = entry.name,
+                                linkTarget = entry.linkName,
+                            )
                             if (target.exists() || Files.isSymbolicLink(target.toPath())) {
                                 target.delete()
                             }
                             try {
-                                Files.createSymbolicLink(target.toPath(), java.nio.file.Paths.get(entry.linkName))
+                                Files.createSymbolicLink(target.toPath(), Paths.get(safeRelativeTarget))
                             } catch (_: UnsupportedOperationException) {
                                 // Windows unprivileged JVM fallback: materialize safe empty marker if OS disallows symlinks.
                             } catch (_: SecurityException) {
@@ -99,7 +109,10 @@ class TarZstArchiveExtractor {
                             val linkFile = resolveSafeEntryTarget(canonicalRoot, entry.linkName)
                             if (linkFile.isFile) {
                                 target.parentFile?.mkdirs()
-                                if (target.exists()) target.delete()
+                                ensureNoParentSymlinkEscape(canonicalRoot, target)
+                                if (target.exists() || Files.isSymbolicLink(target.toPath())) {
+                                    target.delete()
+                                }
                                 try {
                                     Files.createLink(target.toPath(), linkFile.toPath())
                                 } catch (_: UnsupportedOperationException) {
@@ -112,6 +125,12 @@ class TarZstArchiveExtractor {
                             target.parentFile?.mkdirs()
                             // Ensure no symlink component escapes outside destination root.
                             ensureNoParentSymlinkEscape(canonicalRoot, target)
+                            // Remove any pre-existing symlink or file so we never write through a symlink target.
+                            if (target.exists() || Files.isSymbolicLink(target.toPath())) {
+                                if (!target.delete()) {
+                                    throw IOException("Failed to remove existing entry before write: ${target.absolutePath}")
+                                }
+                            }
                             FileOutputStream(target).use { fos ->
                                 while (true) {
                                     val read = tarIn.read(buffer)
@@ -144,8 +163,9 @@ class TarZstArchiveExtractor {
             throw IOException("Source directory does not exist: ${sourceDir.absolutePath}")
         }
         destinationArchive.parentFile?.mkdirs()
-        val tempFile = File(destinationArchive.parentFile, "${destinationArchive.name}.tmp")
+        val tempFile = File(destinationArchive.parentFile, ".${destinationArchive.name}.${UUID.randomUUID()}.tmp")
         val canonicalSource = sourceDir.canonicalFile
+        val buffer = ByteArray(IO_BUFFER_SIZE)
 
         try {
             FileOutputStream(tempFile).use { fos ->
@@ -154,19 +174,13 @@ class TarZstArchiveExtractor {
                         TarArchiveOutputStream(zstdOut).use { tarOut ->
                             tarOut.setLongFileMode(TarArchiveOutputStream.LONGFILE_POSIX)
                             tarOut.setBigNumberMode(TarArchiveOutputStream.BIGNUMBER_POSIX)
-                            packDirectoryRecursively(canonicalSource, canonicalSource, tarOut)
+                            packDirectoryRecursively(canonicalSource, canonicalSource, tarOut, buffer)
                             tarOut.finish()
                         }
                     }
                 }
             }
-            if (destinationArchive.exists() && !destinationArchive.delete()) {
-                throw IOException("Failed to replace existing archive: ${destinationArchive.absolutePath}")
-            }
-            if (!tempFile.renameTo(destinationArchive)) {
-                tempFile.copyTo(destinationArchive, overwrite = true)
-                tempFile.delete()
-            }
+            replaceFileAtomically(tempFile, destinationArchive)
         } catch (t: Throwable) {
             tempFile.delete()
             throw t
@@ -177,9 +191,9 @@ class TarZstArchiveExtractor {
         rootDir: File,
         currentDir: File,
         tarOut: TarArchiveOutputStream,
+        buffer: ByteArray,
     ) {
         val children = currentDir.listFiles()?.sortedBy { it.name } ?: return
-        val buffer = ByteArray(IO_BUFFER_SIZE)
 
         for (child in children) {
             val childPath = child.toPath()
@@ -201,10 +215,10 @@ class TarZstArchiveExtractor {
 
             if (child.isDirectory) {
                 val dirEntry = TarArchiveEntry(child, "$relPath/")
-                dirEntry.mode = if (child.canExecute()) 0b001000000_000_000 or 0x1ED else 0x1ED // 0755
+                dirEntry.mode = 0x1ED // 0755
                 tarOut.putArchiveEntry(dirEntry)
                 tarOut.closeArchiveEntry()
-                packDirectoryRecursively(rootDir, child, tarOut)
+                packDirectoryRecursively(rootDir, child, tarOut, buffer)
             } else if (child.isFile) {
                 val fileEntry = TarArchiveEntry(child, relPath)
                 fileEntry.size = child.length()
@@ -267,18 +281,35 @@ class TarZstArchiveExtractor {
         }
 
         if (linkTarget != null) {
-            validateLinkTarget(canonicalRoot, resolved, entryName, linkTarget)
+            resolveSafeLinkTarget(canonicalRoot, resolved, entryName, linkTarget)
         }
 
         return resolved
     }
 
-    private fun validateLinkTarget(
+    /**
+     * Validates a symlink/hardlink target against [destinationRoot].
+     *
+     * Root-anchored Android symlinks (e.g. `/system/bin/toybox`) that canonicalize strictly inside
+     * [destinationRoot] are safely rewritten to relative targets. Any link that escapes
+     * [destinationRoot], uses a Windows drive prefix, or contains a NUL byte is rejected.
+     */
+    fun resolveSafeLinkTarget(
+        destinationRoot: File,
+        entryName: String,
+        linkTarget: String,
+    ): String {
+        val canonicalRoot = destinationRoot.canonicalFile
+        val linkLocation = resolveSafeEntryTarget(canonicalRoot, entryName)
+        return resolveSafeLinkTarget(canonicalRoot, linkLocation, entryName, linkTarget)
+    }
+
+    private fun resolveSafeLinkTarget(
         canonicalRoot: File,
         linkLocation: File,
         entryName: String,
         linkTarget: String,
-    ) {
+    ): String {
         if (linkTarget.isBlank()) {
             throw ArchiveSecurityException("Empty link target rejected for entry '$entryName'")
         }
@@ -286,16 +317,36 @@ class TarZstArchiveExtractor {
             throw ArchiveSecurityException("Link target contains illegal NUL byte for entry '$entryName'")
         }
         val normalizedTarget = linkTarget.replace('\\', '/')
-        if (normalizedTarget.startsWith("/") || hasWindowsDrivePrefix(normalizedTarget)) {
-            throw ArchiveSecurityException("Absolute link target rejected for '$entryName' -> '$linkTarget'")
+        if (hasWindowsDrivePrefix(normalizedTarget)) {
+            throw ArchiveSecurityException("Windows drive link target rejected for '$entryName' -> '$linkTarget'")
         }
-        val baseDir = linkLocation.parentFile ?: canonicalRoot
+
+        val baseDir = (linkLocation.parentFile ?: canonicalRoot).canonicalFile
+        if (normalizedTarget.startsWith("/")) {
+            val stripped = normalizedTarget.trimStart('/')
+            if (stripped.isEmpty()) {
+                throw ArchiveSecurityException("Root-directory link target rejected for '$entryName' -> '$linkTarget'")
+            }
+            val targetCanonical = File(canonicalRoot, stripped).canonicalFile
+            if (!isStrictlyInsideRoot(canonicalRoot, targetCanonical)) {
+                throw ArchiveSecurityException(
+                    "Absolute symlink escapes destination root: '$entryName' -> '$linkTarget'",
+                )
+            }
+            val relative = baseDir.toPath().relativize(targetCanonical.toPath()).toString().replace('\\', '/')
+            if (relative.isEmpty()) {
+                throw ArchiveSecurityException("Self-referential symlink rejected for '$entryName' -> '$linkTarget'")
+            }
+            return relative
+        }
+
         val targetCanonical = File(baseDir, normalizedTarget).canonicalFile
         if (!isInsideRoot(canonicalRoot, targetCanonical)) {
             throw ArchiveSecurityException(
                 "Symlink/hardlink escapes destination root: '$entryName' -> '$linkTarget'",
             )
         }
+        return normalizedTarget
     }
 
     private fun isRelativeTargetInsideRoot(rootDir: File, linkFile: File, linkTarget: String): Boolean {
@@ -326,19 +377,56 @@ class TarZstArchiveExtractor {
         return candidatePath == rootPath || candidatePath.startsWith(rootPath + File.separator)
     }
 
+    private fun isStrictlyInsideRoot(canonicalRoot: File, candidate: File): Boolean =
+        candidate.path.startsWith(canonicalRoot.path + File.separator)
+
     private fun hasWindowsDrivePrefix(path: String): Boolean =
         path.length >= 2 && path[0].isLetter() && path[1] == ':'
 
+    private fun replaceFileAtomically(source: File, destination: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: Exception) {
+            Files.move(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
+    }
+
     private fun applySafePermissions(file: File, mode: Int, isDir: Boolean) {
+        val ownerExec = (mode and 0b001_000_000) != 0
+        val posixApplied = runCatching {
+            val perms = HashSet<PosixFilePermission>()
+            perms.add(PosixFilePermission.OWNER_READ)
+            perms.add(PosixFilePermission.OWNER_WRITE)
+            perms.add(PosixFilePermission.GROUP_READ)
+            perms.add(PosixFilePermission.OTHERS_READ)
+            if (isDir || ownerExec) {
+                perms.add(PosixFilePermission.OWNER_EXECUTE)
+                perms.add(PosixFilePermission.GROUP_EXECUTE)
+                perms.add(PosixFilePermission.OTHERS_EXECUTE)
+            }
+            Files.setPosixFilePermissions(file.toPath(), perms)
+        }.isSuccess
+        if (posixApplied) return
+
         try {
             if (isDir) {
-                file.setReadable(true, true)
+                file.setReadable(true, false)
+                file.setWritable(false, false)
                 file.setWritable(true, true)
-                file.setExecutable(true, true)
+                file.setExecutable(true, false)
             } else {
                 file.setReadable(true, false)
+                file.setWritable(false, false)
                 file.setWritable(true, true)
-                val ownerExec = (mode and 0b001_000_000) != 0
                 if (ownerExec) {
                     file.setExecutable(true, false)
                 }
@@ -375,6 +463,8 @@ class TarZstArchiveExtractor {
     companion object {
         private const val IO_BUFFER_SIZE = 64 * 1024
         private const val ZSTD_MAGIC = 0xFD2FB528.toInt()
+        private const val ZSTD_SKIPPABLE_MAGIC_BASE = 0x184D2A50
+        private const val ZSTD_SKIPPABLE_MAGIC_MASK = 0xFFFFFFF0.toInt()
         private const val MAX_RAW_BLOCK_SIZE = 128 * 1024
     }
 
@@ -426,6 +516,9 @@ class TarZstArchiveExtractor {
 
         override fun write(b: ByteArray, off: Int, len: Int) {
             if (closed) throw IOException("Stream closed")
+            if (off < 0 || len < 0 || len > b.size - off) {
+                throw IndexOutOfBoundsException("Invalid buffer bounds: off=$off, len=$len, size=${b.size}")
+            }
             var offset = off
             var remaining = len
             while (remaining > 0) {
@@ -471,46 +564,60 @@ class TarZstArchiveExtractor {
 
         private fun readHeaderIfNeeded(): Boolean {
             if (headerRead) return !finished
-            headerRead = true
-            val m0 = input.read()
-            if (m0 == -1) {
-                finished = true
-                return false
-            }
-            val m1 = readByteExact()
-            val m2 = readByteExact()
-            val m3 = readByteExact()
-            val magic = m0 or (m1 shl 8) or (m2 shl 16) or (m3 shl 24)
-            if (magic != ZSTD_MAGIC) {
-                throw IOException("Invalid Zstandard magic header: 0x${magic.toUInt().toString(16)}")
-            }
+            while (true) {
+                val m0 = input.read()
+                if (m0 == -1) {
+                    finished = true
+                    return false
+                }
+                val m1 = readByteExact()
+                val m2 = readByteExact()
+                val m3 = readByteExact()
+                val magic = m0 or (m1 shl 8) or (m2 shl 16) or (m3 shl 24)
 
-            val fhd = readByteExact()
-            val fcsFlag = (fhd ushr 6) and 0x03
-            val singleSegment = ((fhd ushr 5) and 0x01) != 0
-            contentChecksum = ((fhd ushr 2) and 0x01) != 0
-            val dictIdFlag = fhd and 0x03
+                // Skip RFC 8878 skippable frames (0x184D2A50..0x184D2A5F).
+                if ((magic and ZSTD_SKIPPABLE_MAGIC_MASK) == ZSTD_SKIPPABLE_MAGIC_BASE) {
+                    val s0 = readByteExact().toLong()
+                    val s1 = readByteExact().toLong()
+                    val s2 = readByteExact().toLong()
+                    val s3 = readByteExact().toLong()
+                    val skipLen = s0 or (s1 shl 8) or (s2 shl 16) or (s3 shl 24)
+                    skipExact(skipLen)
+                    continue
+                }
 
-            if (!singleSegment) {
-                // Skip Window_Descriptor
-                readByteExact()
-            }
-            val dictIdBytes = when (dictIdFlag) {
-                0 -> 0
-                1 -> 1
-                2 -> 2
-                else -> 4
-            }
-            repeat(dictIdBytes) { readByteExact() }
+                if (magic != ZSTD_MAGIC) {
+                    throw IOException("Invalid Zstandard magic header: 0x${magic.toUInt().toString(16)}")
+                }
 
-            val fcsBytes = when (fcsFlag) {
-                0 -> if (singleSegment) 1 else 0
-                1 -> 2
-                2 -> 4
-                else -> 8
+                val fhd = readByteExact()
+                val fcsFlag = (fhd ushr 6) and 0x03
+                val singleSegment = ((fhd ushr 5) and 0x01) != 0
+                contentChecksum = ((fhd ushr 2) and 0x01) != 0
+                val dictIdFlag = fhd and 0x03
+
+                if (!singleSegment) {
+                    // Skip Window_Descriptor
+                    readByteExact()
+                }
+                val dictIdBytes = when (dictIdFlag) {
+                    0 -> 0
+                    1 -> 1
+                    2 -> 2
+                    else -> 4
+                }
+                repeat(dictIdBytes) { readByteExact() }
+
+                val fcsBytes = when (fcsFlag) {
+                    0 -> if (singleSegment) 1 else 0
+                    1 -> 2
+                    2 -> 4
+                    else -> 8
+                }
+                repeat(fcsBytes) { readByteExact() }
+                headerRead = true
+                return true
             }
-            repeat(fcsBytes) { readByteExact() }
-            return true
         }
 
         private fun readNextBlock(): Boolean {
@@ -524,6 +631,12 @@ class TarZstArchiveExtractor {
             val isLast = (header and 1) != 0
             val blockType = (header ushr 1) and 0x03
             val blockSize = header ushr 3
+
+            if (blockSize > MAX_RAW_BLOCK_SIZE) {
+                throw IOException(
+                    "Invalid Zstandard block size: $blockSize (exceeds maximum $MAX_RAW_BLOCK_SIZE bytes)",
+                )
+            }
 
             when (blockType) {
                 0 -> { // Raw_Block
@@ -556,7 +669,8 @@ class TarZstArchiveExtractor {
                 if (contentChecksum) {
                     repeat(4) { readByteExact() }
                 }
-                finished = true
+                // Reset headerRead so concatenated Zstandard frames are decoded seamlessly.
+                headerRead = false
             }
             return true
         }
@@ -569,6 +683,9 @@ class TarZstArchiveExtractor {
         }
 
         override fun read(b: ByteArray, off: Int, len: Int): Int {
+            if (off < 0 || len < 0 || len > b.size - off) {
+                throw IndexOutOfBoundsException("Invalid buffer bounds: off=$off, len=$len, size=${b.size}")
+            }
             if (len == 0) return 0
             while (blockPos >= blockLen) {
                 if (!readNextBlock()) return -1
@@ -581,6 +698,22 @@ class TarZstArchiveExtractor {
 
         override fun close() {
             input.close()
+        }
+
+        private fun skipExact(count: Long) {
+            var remaining = count
+            val scratch = ByteArray(minOf(remaining, 8192L).toInt().coerceAtLeast(1))
+            while (remaining > 0L) {
+                val skipped = input.skip(remaining)
+                if (skipped > 0L) {
+                    remaining -= skipped
+                } else {
+                    val toRead = minOf(remaining, scratch.size.toLong()).toInt()
+                    val read = input.read(scratch, 0, toRead)
+                    if (read < 0) throw EOFException("Unexpected EOF skipping Zstandard skippable frame")
+                    remaining -= read
+                }
+            }
         }
 
         private fun readByteExact(): Int {

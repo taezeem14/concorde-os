@@ -1,18 +1,29 @@
 package com.concorde.os.host.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
@@ -21,13 +32,17 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BugReport
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DisplaySettings
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.FontDownload
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Shuffle
@@ -57,21 +72,27 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.concorde.os.design.components.AnimatedRedOneCounter
 import com.concorde.os.design.components.OxygenGroupedCard
 import com.concorde.os.design.components.OxygenHairlineDivider
 import com.concorde.os.design.components.OxygenSettingRow
+import com.concorde.os.design.motion.oxygenEntranceReveal
+import com.concorde.os.design.motion.oxygenPressScale
 import com.concorde.os.design.motion.oxygenRubberBandOverscroll
+import com.concorde.os.design.motion.snappySpring
+import com.concorde.os.design.theme.ConcordeMonoFontFamily
 import com.concorde.os.design.theme.FluxClockFontStyle
 import com.concorde.os.design.theme.OxygenSpacing
 import com.concorde.os.design.theme.OxygenTheme
-import com.concorde.os.design.theme.RedOneText
+import com.concorde.os.design.theme.oxygenOnAccent
+import com.concorde.os.design.theme.oxygenSemanticText
 import com.concorde.os.host.data.VmInstanceEntity
 import com.concorde.os.protocol.HardwareSpoofPresets
 import com.concorde.os.protocol.TrinityMode
+import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -81,6 +102,7 @@ private data class DisplayPreset(
     val height: Int,
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun InstanceSettingsScreen(
     viewModel: ConcordeHostViewModel,
@@ -90,8 +112,25 @@ fun InstanceSettingsScreen(
     hasFluidPill: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
-    val topPadding = if (hasFluidPill) 60.dp else 14.dp
-    var showBuildPropPreview by remember { mutableStateOf(true) }
+    val topPadding = if (hasFluidPill) 64.dp else 14.dp
+    val isDark = OxygenTheme.colors.isDark
+    val clipboardManager = LocalClipboardManager.current
+    var showBuildPropPreview by remember { mutableStateOf(false) }
+    var buildPropCopied by remember { mutableStateOf(false) }
+    var pendingRestartHint by remember(selectedVm?.id) { mutableStateOf(false) }
+
+    LaunchedEffect(buildPropCopied) {
+        if (buildPropCopied) {
+            delay(1_800L)
+            buildPropCopied = false
+        }
+    }
+
+    LaunchedEffect(selectedVm?.id, selectedVm?.state) {
+        if (selectedVm == null || (!isVmRunning(selectedVm.state) && !isVmTransitioning(selectedVm.state))) {
+            pendingRestartHint = false
+        }
+    }
 
     val resolutionPresets = remember {
         listOf(
@@ -103,6 +142,11 @@ fun InstanceSettingsScreen(
     val dpiOptions = remember { listOf(360, 420, 480, 560) }
     val refreshOptions = remember { listOf(60, 90, 120) }
 
+    val semanticAmber = oxygenSemanticText(OxygenTheme.colors.warningAmber, isDark)
+    val semanticBlue = oxygenSemanticText(OxygenTheme.colors.oxygenBlue, isDark)
+    val semanticEmerald = oxygenSemanticText(OxygenTheme.colors.trinityEmerald, isDark)
+    val semanticRed = oxygenSemanticText(OxygenTheme.colors.signatureRed, isDark)
+
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -112,6 +156,7 @@ fun InstanceSettingsScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .displayCutoutPadding()
                 .oxygenRubberBandOverscroll(),
             contentPadding = PaddingValues(
                 start = OxygenSpacing.screenGutter,
@@ -123,11 +168,18 @@ fun InstanceSettingsScreen(
         ) {
             // Header
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .oxygenEntranceReveal(index = 0, replayKey = "settings_hdr"),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                ) {
                     Text(
                         text = "Settings",
                         style = OxygenTheme.typography.headlineLarge,
                         color = OxygenTheme.colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = if (selectedVm != null) {
@@ -137,6 +189,8 @@ fun InstanceSettingsScreen(
                         },
                         style = OxygenTheme.typography.labelMedium,
                         color = OxygenTheme.colors.textSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
@@ -147,6 +201,7 @@ fun InstanceSettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .oxygenEntranceReveal(index = 1, replayKey = "settings_vms")
                             .horizontalScroll(rememberScrollState()),
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
@@ -162,9 +217,49 @@ fun InstanceSettingsScreen(
                 }
             }
 
+            // Restart-required banner when display/RAM/Trinity changes are made while VM is live
+            item {
+                val vmLive = selectedVm != null && (isVmRunning(selectedVm.state) || isVmTransitioning(selectedVm.state))
+                AnimatedVisibility(
+                    visible = vmLive && pendingRestartHint,
+                    enter = expandVertically(animationSpec = snappySpring()) + fadeIn(),
+                    exit = shrinkVertically(animationSpec = snappySpring()) + fadeOut(),
+                ) {
+                    Surface(
+                        color = OxygenTheme.colors.warningAmber.copy(alpha = if (isDark) 0.16f else 0.14f),
+                        shape = RoundedCornerShape(18.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Info,
+                                contentDescription = null,
+                                tint = semanticAmber,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Text(
+                                text = "Restart ${selectedVm?.name ?: "the VM"} to apply updated display, RAM, or Trinity settings.",
+                                style = OxygenTheme.typography.bodySmall,
+                                color = semanticAmber,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                    }
+                }
+            }
+
             // Appearance & Flux Themes 2.0 (global host controls)
             item {
-                OxygenGroupedCard(sectionTitle = "Appearance & Flux Themes 2.0") {
+                OxygenGroupedCard(
+                    sectionTitle = "Appearance & Flux Themes 2.0",
+                    modifier = Modifier.oxygenEntranceReveal(index = 2, replayKey = "settings_appearance"),
+                ) {
                     OxygenSettingRow(
                         title = "OLED Pure Dark Mode",
                         subtitle = if (uiState.darkTheme) "Pure #000000 OLED canvas" else "Ceramic Light #F7F7F9 canvas",
@@ -196,10 +291,14 @@ fun InstanceSettingsScreen(
 
             if (selectedVm != null) {
                 val activeProfile = parseSpoofProfileOrDefault(selectedVm.spoofProfileJson)
+                val vmLive = isVmRunning(selectedVm.state) || isVmTransitioning(selectedVm.state)
 
                 // 1. Display & Refresh Rate
                 item {
-                    OxygenGroupedCard(sectionTitle = "Display & Refresh Rate") {
+                    OxygenGroupedCard(
+                        sectionTitle = "Display & Refresh Rate",
+                        modifier = Modifier.oxygenEntranceReveal(index = 3, replayKey = "settings_display"),
+                    ) {
                         OxygenSettingRow(
                             title = "Virtual Display Resolution",
                             subtitle = "Applied to SurfaceView compositor",
@@ -208,11 +307,12 @@ fun InstanceSettingsScreen(
                             trailingValue = "${selectedVm.resolutionWidth}×${selectedVm.resolutionHeight}",
                             showChevron = false,
                         )
-                        Row(
+                        FlowRow(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 12.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             resolutionPresets.forEach { preset ->
                                 val isSelected = selectedVm.resolutionWidth == preset.width &&
@@ -222,15 +322,20 @@ fun InstanceSettingsScreen(
                                     selected = isSelected,
                                     accent = OxygenTheme.colors.oxygenBlue,
                                     onClick = {
-                                        viewModel.updateInstance(
-                                            selectedVm.copy(
-                                                resolutionWidth = preset.width,
-                                                resolutionHeight = preset.height,
-                                            ),
-                                            message = "Resolution set to ${preset.label}",
+                                        viewModel.updateDisplayConfig(
+                                            vmId = selectedVm.id,
+                                            width = preset.width,
+                                            height = preset.height,
+                                            dpi = selectedVm.dpi,
+                                            fpsCap = selectedVm.fpsCap,
+                                            message = if (vmLive) {
+                                                "Resolution saved (${preset.label}) — restart VM to apply"
+                                            } else {
+                                                "Resolution set to ${preset.label}"
+                                            },
                                         )
+                                        if (vmLive) pendingRestartHint = true
                                     },
-                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
@@ -255,10 +360,19 @@ fun InstanceSettingsScreen(
                                     selected = selectedVm.dpi == dpi,
                                     accent = OxygenTheme.colors.oxygenBlue,
                                     onClick = {
-                                        viewModel.updateInstance(
-                                            selectedVm.copy(dpi = dpi),
-                                            message = "DPI set to $dpi",
+                                        viewModel.updateDisplayConfig(
+                                            vmId = selectedVm.id,
+                                            width = selectedVm.resolutionWidth,
+                                            height = selectedVm.resolutionHeight,
+                                            dpi = dpi,
+                                            fpsCap = selectedVm.fpsCap,
+                                            message = if (vmLive) {
+                                                "DPI saved ($dpi) — restart VM to apply"
+                                            } else {
+                                                "DPI set to $dpi"
+                                            },
                                         )
+                                        if (vmLive) pendingRestartHint = true
                                     },
                                     modifier = Modifier.weight(1f),
                                 )
@@ -285,10 +399,19 @@ fun InstanceSettingsScreen(
                                     selected = selectedVm.fpsCap == hz,
                                     accent = OxygenTheme.colors.trinityEmerald,
                                     onClick = {
-                                        viewModel.updateInstance(
-                                            selectedVm.copy(fpsCap = hz),
-                                            message = "Refresh rate set to ${hz}Hz",
+                                        viewModel.updateDisplayConfig(
+                                            vmId = selectedVm.id,
+                                            width = selectedVm.resolutionWidth,
+                                            height = selectedVm.resolutionHeight,
+                                            dpi = selectedVm.dpi,
+                                            fpsCap = hz,
+                                            message = if (vmLive) {
+                                                "Refresh cap saved (${hz}Hz) — restart VM to apply"
+                                            } else {
+                                                "Refresh rate set to ${hz}Hz"
+                                            },
                                         )
+                                        if (vmLive) pendingRestartHint = true
                                     },
                                     modifier = Modifier.weight(1f),
                                 )
@@ -306,8 +429,12 @@ fun InstanceSettingsScreen(
                         sliderRamMb = selectedVm.allocatedRamMb.toFloat().coerceIn(4096f, 12288f)
                     }
                     val currentMode = parseTrinityMode(selectedVm.trinityMode)
+                    val snappedPreview = ((sliderRamMb / 512f).roundToInt() * 512).coerceIn(4096, 12288)
 
-                    OxygenGroupedCard(sectionTitle = "Trinity Engine Lab") {
+                    OxygenGroupedCard(
+                        sectionTitle = "Trinity Engine Lab",
+                        modifier = Modifier.oxygenEntranceReveal(index = 4, replayKey = "settings_trinity"),
+                    ) {
                         OxygenSettingRow(
                             title = "Scheduler Profile",
                             subtitle = "Balances CPU affinity, thermals & GPU frame pacing",
@@ -315,11 +442,12 @@ fun InstanceSettingsScreen(
                             iconBadgeColor = OxygenTheme.colors.trinityEmerald,
                             showChevron = false,
                         )
-                        Row(
+                        FlowRow(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(bottom = 12.dp),
                             horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             TrinityMode.entries.forEach { mode ->
                                 SelectablePill(
@@ -328,12 +456,17 @@ fun InstanceSettingsScreen(
                                     selected = currentMode == mode,
                                     accent = OxygenTheme.colors.trinityEmerald,
                                     onClick = {
-                                        viewModel.updateInstance(
-                                            selectedVm.copy(trinityMode = mode.name),
-                                            message = "Trinity Engine → ${mode.name}",
+                                        viewModel.updateTrinityMode(
+                                            vmId = selectedVm.id,
+                                            mode = mode,
+                                            message = if (vmLive) {
+                                                "Trinity Engine saved (${mode.name}) — restart VM to apply"
+                                            } else {
+                                                "Trinity Engine → ${mode.name}"
+                                            },
                                         )
+                                        if (vmLive) pendingRestartHint = true
                                     },
-                                    modifier = Modifier.weight(1f),
                                 )
                             }
                         }
@@ -352,6 +485,7 @@ fun InstanceSettingsScreen(
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Row(
+                                    modifier = Modifier.weight(1f),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                                 ) {
@@ -365,7 +499,7 @@ fun InstanceSettingsScreen(
                                         Icon(
                                             imageVector = Icons.Rounded.Memory,
                                             contentDescription = null,
-                                            tint = Color.White,
+                                            tint = oxygenOnAccent(OxygenTheme.colors.trinityEmerald),
                                             modifier = Modifier.size(20.dp),
                                         )
                                     }
@@ -374,19 +508,24 @@ fun InstanceSettingsScreen(
                                             text = "Allocated RAM",
                                             style = OxygenTheme.typography.bodyLarge.copy(fontWeight = FontWeight.Medium),
                                             color = OxygenTheme.colors.textPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                         Text(
                                             text = "4096 MB – 12288 MB container pool",
                                             style = OxygenTheme.typography.bodySmall,
                                             color = OxygenTheme.colors.textSecondary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 }
-                                RedOneText(
-                                    text = "${((sliderRamMb / 512f).roundToInt() * 512)} MB",
+                                Spacer(modifier = Modifier.width(8.dp))
+                                AnimatedRedOneCounter(
+                                    text = "$snappedPreview MB",
                                     style = OxygenTheme.typography.titleSmall,
-                                    baseColor = OxygenTheme.colors.trinityEmerald,
-                                    redColor = OxygenTheme.colors.signatureRed,
+                                    baseColor = semanticEmerald,
+                                    redColor = semanticRed,
                                 )
                             }
                             Slider(
@@ -395,10 +534,16 @@ fun InstanceSettingsScreen(
                                 onValueChangeFinished = {
                                     val snapped = ((sliderRamMb / 512f).roundToInt() * 512).coerceIn(4096, 12288)
                                     if (snapped != selectedVm.allocatedRamMb) {
-                                        viewModel.updateInstance(
-                                            selectedVm.copy(allocatedRamMb = snapped),
-                                            message = "Allocated RAM set to $snapped MB",
+                                        viewModel.updateAllocatedRam(
+                                            vmId = selectedVm.id,
+                                            ramMb = snapped,
+                                            message = if (vmLive) {
+                                                "Allocated RAM saved ($snapped MB) — restart VM to apply"
+                                            } else {
+                                                "Allocated RAM set to $snapped MB"
+                                            },
                                         )
+                                        if (vmLive) pendingRestartHint = true
                                     }
                                 },
                                 valueRange = 4096f..12288f,
@@ -415,7 +560,10 @@ fun InstanceSettingsScreen(
 
                 // 3. Hardware Identity Spoofer
                 item {
-                    OxygenGroupedCard(sectionTitle = "Hardware Identity Spoofer") {
+                    OxygenGroupedCard(
+                        sectionTitle = "Hardware Identity Spoofer",
+                        modifier = Modifier.oxygenEntranceReveal(index = 5, replayKey = "settings_spoofer"),
+                    ) {
                         OxygenSettingRow(
                             title = "Active Device Identity",
                             subtitle = activeProfile.profileName,
@@ -438,7 +586,7 @@ fun InstanceSettingsScreen(
                             ).forEach { (shortLabel, preset) ->
                                 SelectablePill(
                                     label = shortLabel,
-                                    selected = activeProfile.model == preset.model &&
+                                    selected = activeProfile.profileName == preset.profileName &&
                                         activeProfile.bootloaderSerial == preset.bootloaderSerial,
                                     accent = OxygenTheme.colors.signatureRed,
                                     onClick = { viewModel.applySpoofProfile(selectedVm.id, preset) },
@@ -472,23 +620,85 @@ fun InstanceSettingsScreen(
                             onClick = { showBuildPropPreview = !showBuildPropPreview },
                         )
 
-                        AnimatedVisibility(visible = showBuildPropPreview) {
-                            Surface(
+                        AnimatedVisibility(
+                            visible = showBuildPropPreview,
+                            enter = expandVertically(animationSpec = snappySpring()) + fadeIn(),
+                            exit = shrinkVertically(animationSpec = snappySpring()) + fadeOut(),
+                        ) {
+                            Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(bottom = 12.dp),
-                                shape = RoundedCornerShape(14.dp),
-                                color = if (OxygenTheme.colors.isDark) Color(0xFF0A0A0D) else Color(0xFFF2F2F6),
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
-                                Text(
-                                    text = activeProfile.toBuildPropBlock(),
-                                    style = OxygenTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                    color = OxygenTheme.colors.textSecondary,
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .horizontalScroll(rememberScrollState())
-                                        .padding(12.dp),
-                                )
+                                val buildPropText = remember(activeProfile) { activeProfile.toBuildPropBlock() }
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(14.dp),
+                                    color = if (isDark) Color(0xFF0A0A0D) else Color(0xFFF2F2F6),
+                                ) {
+                                    SelectionContainer {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(max = 260.dp)
+                                                .verticalScroll(rememberScrollState())
+                                                .horizontalScroll(rememberScrollState())
+                                                .padding(12.dp),
+                                        ) {
+                                            Text(
+                                                text = buildPropText,
+                                                style = OxygenTheme.typography.bodySmall.copy(
+                                                    fontFamily = ConcordeMonoFontFamily,
+                                                ),
+                                                color = OxygenTheme.colors.textSecondary,
+                                            )
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.End,
+                                ) {
+                                    val copyInteraction = remember { MutableInteractionSource() }
+                                    Surface(
+                                        color = if (buildPropCopied) {
+                                            OxygenTheme.colors.trinityEmerald.copy(alpha = 0.16f)
+                                        } else {
+                                            OxygenTheme.colors.secondaryContainer
+                                        },
+                                        shape = CircleShape,
+                                        modifier = Modifier
+                                            .oxygenPressScale(copyInteraction, pressedScale = 0.94f)
+                                            .clip(CircleShape)
+                                            .clickable(
+                                                interactionSource = copyInteraction,
+                                                indication = null,
+                                            ) {
+                                                clipboardManager.setText(AnnotatedString(buildPropText))
+                                                buildPropCopied = true
+                                                viewModel.showToast("Copied build.prop overlay")
+                                            },
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        ) {
+                                            Icon(
+                                                imageVector = if (buildPropCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                                contentDescription = null,
+                                                tint = if (buildPropCopied) semanticEmerald else semanticBlue,
+                                                modifier = Modifier.size(15.dp),
+                                            )
+                                            Text(
+                                                text = if (buildPropCopied) "Copied!" else "Copy build.prop",
+                                                style = OxygenTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                                color = if (buildPropCopied) semanticEmerald else OxygenTheme.colors.textPrimary,
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -496,7 +706,10 @@ fun InstanceSettingsScreen(
 
                 // 4. Superuser & Stealth Isolation
                 item {
-                    OxygenGroupedCard(sectionTitle = "Superuser & Stealth Isolation") {
+                    OxygenGroupedCard(
+                        sectionTitle = "Superuser & Stealth Isolation",
+                        modifier = Modifier.oxygenEntranceReveal(index = 6, replayKey = "settings_root"),
+                    ) {
                         OxygenSettingRow(
                             title = "concorde-sud Root Access",
                             subtitle = "Bridge container su daemon to Fluid Cloud approval",
@@ -547,7 +760,10 @@ fun InstanceSettingsScreen(
 
             // 5. Android 12–16 Phantom Process Killer Helper
             item {
-                OxygenGroupedCard(sectionTitle = "Host Diagnostics • Android 12–16") {
+                OxygenGroupedCard(
+                    sectionTitle = "Host Diagnostics • Android 12–16",
+                    modifier = Modifier.oxygenEntranceReveal(index = 7, replayKey = "settings_diag"),
+                ) {
                     OxygenSettingRow(
                         title = "Phantom Process Killer Helper",
                         subtitle = "Prevent Android from terminating background VM child processes (Signal 9)",
@@ -564,7 +780,7 @@ fun InstanceSettingsScreen(
     if (uiState.showAdbHelperSheet) {
         PhantomKillerAdbBottomSheet(
             commands = viewModel.adbCommands,
-            onCopy = { label, text ->
+            onCopy = { label, _ ->
                 viewModel.showToast("Copied $label")
             },
             onDismiss = { viewModel.setAdbHelperSheetVisible(false) },
@@ -581,6 +797,17 @@ private fun PhantomKillerAdbBottomSheet(
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val clipboardManager = LocalClipboardManager.current
+    val isDark = OxygenTheme.colors.isDark
+    val semanticAmber = oxygenSemanticText(OxygenTheme.colors.warningAmber, isDark)
+    val semanticEmerald = oxygenSemanticText(OxygenTheme.colors.trinityEmerald, isDark)
+    var copiedKey by remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(copiedKey) {
+        if (copiedKey != null) {
+            delay(1_800L)
+            copiedKey = null
+        }
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -592,8 +819,11 @@ private fun PhantomKillerAdbBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
+                .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Row(
@@ -602,7 +832,7 @@ private fun PhantomKillerAdbBottomSheet(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(38.dp)
+                        .size(40.dp)
                         .clip(CircleShape)
                         .background(OxygenTheme.colors.warningAmber.copy(alpha = 0.18f)),
                     contentAlignment = Alignment.Center,
@@ -610,15 +840,17 @@ private fun PhantomKillerAdbBottomSheet(
                     Icon(
                         imageVector = Icons.Rounded.BugReport,
                         contentDescription = null,
-                        tint = OxygenTheme.colors.warningAmber,
+                        tint = semanticAmber,
                         modifier = Modifier.size(20.dp),
                     )
                 }
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = "Phantom Process Killer Helper",
                         style = OxygenTheme.typography.titleLarge,
                         color = OxygenTheme.colors.textPrimary,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
                     )
                     Text(
                         text = "Run once via Wireless ADB on Android 12–16",
@@ -635,14 +867,19 @@ private fun PhantomKillerAdbBottomSheet(
             )
 
             commands.forEachIndexed { index, cmd ->
+                val key = "cmd_$index"
+                val isCopied = copiedKey == key
+                val interaction = remember { MutableInteractionSource() }
                 Surface(
-                    color = if (OxygenTheme.colors.isDark) Color(0xFF0C0C10) else Color(0xFFF1F1F5),
+                    color = if (isDark) Color(0xFF0C0C10) else Color(0xFFF1F1F5),
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
                         .fillMaxWidth()
+                        .oxygenPressScale(interaction, pressedScale = 0.98f)
                         .clip(RoundedCornerShape(14.dp))
-                        .clickable {
+                        .clickable(interactionSource = interaction, indication = null) {
                             clipboardManager.setText(AnnotatedString(cmd))
+                            copiedKey = key
                             onCopy("command ${index + 1}", cmd)
                         },
                 ) {
@@ -653,49 +890,80 @@ private fun PhantomKillerAdbBottomSheet(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Text(
-                            text = cmd,
-                            style = OxygenTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                            color = OxygenTheme.colors.textPrimary,
-                            modifier = Modifier.weight(1f),
-                            maxLines = 3,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Icon(
-                            imageVector = Icons.Rounded.ContentCopy,
-                            contentDescription = "Copy Command",
-                            tint = OxygenTheme.colors.signatureRed,
-                            modifier = Modifier.size(18.dp),
-                        )
+                        SelectionContainer(modifier = Modifier.weight(1f)) {
+                            Box(modifier = Modifier.horizontalScroll(rememberScrollState())) {
+                                Text(
+                                    text = cmd,
+                                    style = OxygenTheme.typography.bodySmall.copy(
+                                        fontFamily = ConcordeMonoFontFamily,
+                                    ),
+                                    color = OxygenTheme.colors.textPrimary,
+                                    softWrap = false,
+                                )
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .size(36.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    if (isCopied) {
+                                        OxygenTheme.colors.trinityEmerald.copy(alpha = 0.16f)
+                                    } else {
+                                        Color.Transparent
+                                    },
+                                ),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Icon(
+                                imageVector = if (isCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
+                                contentDescription = if (isCopied) "Copied" else "Copy Command",
+                                tint = if (isCopied) semanticEmerald else OxygenTheme.colors.signatureRed,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(2.dp))
 
+            val allCopied = copiedKey == "all"
+            val copyAllInteraction = remember { MutableInteractionSource() }
             Button(
                 onClick = {
                     val joined = commands.joinToString("\n")
                     clipboardManager.setText(AnnotatedString(joined))
+                    copiedKey = "all"
                     onCopy("all ADB commands", joined)
                 },
+                interactionSource = copyAllInteraction,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp),
+                    .height(48.dp)
+                    .oxygenPressScale(copyAllInteraction, pressedScale = 0.97f),
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
-                    containerColor = OxygenTheme.colors.signatureRed,
-                    contentColor = Color.White,
+                    containerColor = if (allCopied) {
+                        OxygenTheme.colors.trinityEmerald
+                    } else {
+                        OxygenTheme.colors.signatureRed
+                    },
+                    contentColor = if (allCopied) {
+                        oxygenOnAccent(OxygenTheme.colors.trinityEmerald)
+                    } else {
+                        Color.White
+                    },
                 ),
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.ContentCopy,
+                    imageVector = if (allCopied) Icons.Rounded.Check else Icons.Rounded.ContentCopy,
                     contentDescription = null,
                     modifier = Modifier.size(18.dp),
                 )
                 Spacer(modifier = Modifier.width(8.dp))
                 Text(
-                    text = "Copy All Commands",
+                    text = if (allCopied) "Copied All Commands!" else "Copy All Commands",
                     style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 )
             }

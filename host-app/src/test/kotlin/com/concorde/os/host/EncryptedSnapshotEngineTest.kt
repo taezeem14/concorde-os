@@ -141,4 +141,74 @@ class EncryptedSnapshotEngineTest {
             assertFalse(restored.exists())
         }
     }
+
+    @Test
+    fun `chunked V2 snapshot roundtrips across multiple chunks and rejects truncation or trailing data`() {
+        val chunkedEngine = EncryptedSnapshotEngine(
+            archiveExtractor = TarZstArchiveExtractor(),
+            memoryKiB = 8_192,
+            iterations = 1,
+            parallelism = 1,
+            chunkSizeBytes = 4_096,
+        )
+        val plain = File(tempFolder.root, "multi_chunk.bin")
+        val payload = ByteArray(11_500) { idx -> ((idx * 31 + 17) and 0xFF).toByte() }
+        plain.writeBytes(payload)
+
+        val enc = File(tempFolder.root, "multi_chunk.enc")
+        val dec = File(tempFolder.root, "multi_chunk.dec")
+        val pass = "ChunkedV2-Pass!".toCharArray()
+
+        chunkedEngine.encryptFile(plain, enc, pass)
+        assertTrue(chunkedEngine.isEncryptedArchive(enc))
+        assertEquals(
+            EncryptedSnapshotEngine.SNAPSHOT_MAGIC_V2,
+            String(enc.readBytes().copyOfRange(0, EncryptedSnapshotEngine.MAGIC_BYTES_V2.size)),
+        )
+
+        chunkedEngine.decryptFile(enc, dec, pass)
+        assertTrue(payload.contentEquals(dec.readBytes()))
+
+        // Truncated final chunk must fail
+        val truncated = File(tempFolder.root, "multi_chunk_trunc.enc")
+        val fullBytes = enc.readBytes()
+        truncated.writeBytes(fullBytes.copyOfRange(0, fullBytes.size - 10))
+        try {
+            chunkedEngine.decryptFile(truncated, File(tempFolder.root, "out_trunc.bin"), pass)
+            fail("Expected SecurityException on truncated V2 archive")
+        } catch (_: SecurityException) {
+            assertFalse(File(tempFolder.root, "out_trunc.bin").exists())
+        }
+
+        // Trailing bytes after final chunk must fail
+        val trailing = File(tempFolder.root, "multi_chunk_trail.enc")
+        trailing.writeBytes(fullBytes + byteArrayOf(0x00, 0x01, 0x02))
+        try {
+            chunkedEngine.decryptFile(trailing, File(tempFolder.root, "out_trail.bin"), pass)
+            fail("Expected SecurityException on trailing bytes after V2 final chunk")
+        } catch (_: SecurityException) {
+            assertFalse(File(tempFolder.root, "out_trail.bin").exists())
+        }
+    }
+
+    @Test
+    fun `legacy V1 encrypted snapshot remains backward compatible`() {
+        val plain = File(tempFolder.root, "legacy_v1.bin")
+        val payload = "ConcordeOS Legacy V1 Snapshot Payload".toByteArray()
+        plain.writeBytes(payload)
+
+        val encV1 = File(tempFolder.root, "legacy_v1.enc")
+        val decV1 = File(tempFolder.root, "legacy_v1.dec")
+        val pass = "LegacyV1-Key!".toCharArray()
+
+        engine.encryptFileV1ForCompatTest(plain, encV1, pass)
+        assertTrue(engine.isEncryptedArchive(encV1))
+        assertEquals(
+            EncryptedSnapshotEngine.SNAPSHOT_MAGIC,
+            String(encV1.readBytes().copyOfRange(0, EncryptedSnapshotEngine.MAGIC_BYTES.size)),
+        )
+
+        engine.decryptFile(encV1, decV1, pass)
+        assertTrue(payload.contentEquals(decV1.readBytes()))
+    }
 }

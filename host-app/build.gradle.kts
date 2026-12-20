@@ -14,8 +14,8 @@ android {
         applicationId = "com.concorde.os.host"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1601
-        versionName = "16.0.1-mach1"
+        versionCode = 1610
+        versionName = "16.1.0-mach1"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -93,7 +93,11 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
 
     implementation(libs.okhttp)
-    implementation(libs.zstd.jni)
+    implementation(libs.zstd.jni) {
+        artifact {
+            type = "aar"
+        }
+    }
     implementation(libs.commons.compress)
     implementation(libs.bouncycastle.prov)
 

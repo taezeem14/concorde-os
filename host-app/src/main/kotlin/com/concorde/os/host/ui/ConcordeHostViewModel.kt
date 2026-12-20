@@ -33,6 +33,14 @@ import java.io.InputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
+
+data class ToastBannerState(
+    val id: Long,
+    val message: String,
+    val isError: Boolean = false,
+)
 
 enum class HostTab(val label: String) {
     CONTROL_DECK("Control Deck"),
@@ -49,14 +57,17 @@ data class HostUiState(
     val showNewInstanceSheet: Boolean = false,
     val snapshotSheetVmId: String? = null,
     val pendingRestoreSnapshot: SnapshotEntity? = null,
+    val restoreError: String? = null,
     val pendingRootAuthAlert: FluidCloudEvent? = null,
+    val pendingRootAlwaysAllow: Boolean = false,
+    val pendingStopVmId: String? = null,
     val showAdbHelperSheet: Boolean = false,
     val fpsHudVisible: Boolean = true,
     val smartSidebarOpen: Boolean = false,
     val isBusy: Boolean = false,
+    val initError: String? = null,
     val manifestUrl: String = DEFAULT_ROM_MANIFEST_URL,
-    val toastMessage: String? = null,
-    val toastIsError: Boolean = false,
+    val toast: ToastBannerState? = null,
 )
 
 class ConcordeHostViewModel(
@@ -65,6 +76,9 @@ class ConcordeHostViewModel(
 
     private val _uiState = MutableStateFlow(HostUiState())
     val uiState: StateFlow<HostUiState> = _uiState.asStateFlow()
+
+    private val activeActionCount = AtomicInteger(0)
+    private val toastSeq = AtomicLong(0L)
 
     val instances: StateFlow<List<VmInstanceEntity>> = repository.instances
         .stateIn(
@@ -97,16 +111,24 @@ class ConcordeHostViewModel(
     val adbCommands: List<String> by lazy { repository.phantomKillerAdbCommands() }
 
     init {
+        retryInitDefaultInstance()
+    }
+
+    fun retryInitDefaultInstance() {
         viewModelScope.launch {
-            runCatching { repository.ensureDefaultInstance() }
-                .onSuccess { defaultVm ->
-                    _uiState.update { state ->
-                        if (state.selectedVmId == null) state.copy(selectedVmId = defaultVm.id) else state
-                    }
+            _uiState.update { it.copy(initError = null) }
+            try {
+                val defaultVm = repository.ensureDefaultInstance()
+                _uiState.update { state ->
+                    if (state.selectedVmId == null) state.copy(selectedVmId = defaultVm.id) else state
                 }
-                .onFailure { error ->
-                    showToast("Failed to initialize default VM: ${error.message ?: "unknown"}", isError = true)
-                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (error: Exception) {
+                val msg = error.message ?: "Failed to initialize default VM"
+                _uiState.update { it.copy(initError = msg) }
+                showToast(msg, isError = true)
+            }
         }
     }
 
@@ -177,19 +199,27 @@ class ConcordeHostViewModel(
     }
 
     fun requestRestoreSnapshot(snapshot: SnapshotEntity) {
-        _uiState.update { it.copy(pendingRestoreSnapshot = snapshot) }
+        _uiState.update { it.copy(pendingRestoreSnapshot = snapshot, restoreError = null) }
     }
 
     fun dismissRestoreDialog() {
-        _uiState.update { it.copy(pendingRestoreSnapshot = null) }
+        _uiState.update { it.copy(pendingRestoreSnapshot = null, restoreError = null) }
     }
 
-    fun requestRootAuthDialog(alert: FluidCloudEvent) {
-        _uiState.update { it.copy(pendingRootAuthAlert = alert) }
+    fun requestRootAuthDialog(alert: FluidCloudEvent, alwaysAllow: Boolean = false) {
+        _uiState.update { it.copy(pendingRootAuthAlert = alert, pendingRootAlwaysAllow = alwaysAllow) }
     }
 
     fun dismissRootAuthDialog() {
-        _uiState.update { it.copy(pendingRootAuthAlert = null) }
+        _uiState.update { it.copy(pendingRootAuthAlert = null, pendingRootAlwaysAllow = false) }
+    }
+
+    fun requestStopConfirmation(vmId: String) {
+        _uiState.update { it.copy(pendingStopVmId = vmId) }
+    }
+
+    fun dismissStopConfirmation() {
+        _uiState.update { it.copy(pendingStopVmId = null) }
     }
 
     fun setAdbHelperSheetVisible(visible: Boolean) {
@@ -213,11 +243,18 @@ class ConcordeHostViewModel(
     }
 
     fun showToast(message: String, isError: Boolean = false) {
-        _uiState.update { it.copy(toastMessage = message, toastIsError = isError) }
+        val id = toastSeq.incrementAndGet()
+        _uiState.update { it.copy(toast = ToastBannerState(id = id, message = message, isError = isError)) }
     }
 
-    fun clearToast() {
-        _uiState.update { it.copy(toastMessage = null, toastIsError = false) }
+    fun clearToast(expectedId: Long? = null) {
+        _uiState.update { state ->
+            if (expectedId == null || state.toast?.id == expectedId) {
+                state.copy(toast = null)
+            } else {
+                state
+            }
+        }
     }
 
     fun createInstance(
@@ -245,6 +282,24 @@ class ConcordeHostViewModel(
         }
     }
 
+    fun updateDisplayConfig(vmId: String, width: Int, height: Int, dpi: Int, fpsCap: Int, message: String? = null) {
+        launchAction(successMessage = message) {
+            repository.updateDisplayConfig(vmId, width, height, dpi, fpsCap)
+        }
+    }
+
+    fun updateAllocatedRam(vmId: String, ramMb: Int, message: String? = null) {
+        launchAction(successMessage = message) {
+            repository.updateAllocatedRam(vmId, ramMb)
+        }
+    }
+
+    fun updateTrinityMode(vmId: String, mode: TrinityMode, message: String? = null) {
+        launchAction(successMessage = message) {
+            repository.updateTrinityMode(vmId, mode)
+        }
+    }
+
     fun updateInstance(entity: VmInstanceEntity, message: String? = null) {
         launchAction(successMessage = message) {
             repository.updateInstance(entity)
@@ -258,15 +313,21 @@ class ConcordeHostViewModel(
     }
 
     fun bootInstance(vmId: String, openViewport: Boolean = false) {
-        launchAction(successMessage = "Booting ConcordeOS instance") {
-            repository.bootInstance(vmId)
-            if (openViewport) {
-                _uiState.update { it.copy(selectedVmId = vmId, activeTab = HostTab.VIEWPORT) }
+        launchAction {
+            val result = repository.bootInstance(vmId)
+            result.onSuccess {
+                showToast("ConcordeOS instance booting", isError = false)
+                if (openViewport) {
+                    _uiState.update { it.copy(selectedVmId = vmId, activeTab = HostTab.VIEWPORT) }
+                }
+            }.onFailure { err ->
+                showToast(err.message ?: "Failed to boot instance — install a ROM in ROM Hub first", isError = true)
             }
         }
     }
 
     fun stopInstance(vmId: String, force: Boolean = false) {
+        _uiState.update { it.copy(pendingStopVmId = null) }
         launchAction(successMessage = if (force) "Instance force stopped" else "Instance stopped") {
             repository.stopInstance(vmId, force = force)
         }
@@ -299,38 +360,66 @@ class ConcordeHostViewModel(
             RootVerdict.ALLOW_ALWAYS -> "Root policy saved (Always Allow)"
             RootVerdict.DENY -> "Root request denied"
         }
-        _uiState.update { it.copy(pendingRootAuthAlert = null) }
+        _uiState.update { it.copy(pendingRootAuthAlert = null, pendingRootAlwaysAllow = false) }
         launchAction(successMessage = label) {
             repository.respondToRootPrompt(alertId, verdict)
         }
     }
 
-    fun createSnapshot(vmId: String, label: String, passphrase: String) {
+    fun createSnapshot(
+        vmId: String,
+        label: String,
+        passphrase: String,
+        onComplete: (Result<Unit>) -> Unit = {},
+    ) {
         val cleanLabel = label.trim().ifEmpty { "Snapshot ${formatShortTimestamp(System.currentTimeMillis())}" }
         val chars = if (passphrase.isNotEmpty()) passphrase.toCharArray() else null
-        launchAction(
-            successMessage = if (chars != null) {
-                "Encrypted snapshot '$cleanLabel' saved"
-            } else {
-                "Snapshot '$cleanLabel' saved"
-            },
-        ) {
+        viewModelScope.launch {
+            beginBusy()
             try {
                 repository.createSnapshot(vmId, cleanLabel, chars)
+                showToast(
+                    if (chars != null) "Encrypted snapshot '$cleanLabel' saved" else "Snapshot '$cleanLabel' saved",
+                    isError = false,
+                )
+                onComplete(Result.success(Unit))
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                showToast(e.message ?: "Snapshot failed", isError = true)
+                onComplete(Result.failure(e))
             } finally {
                 chars?.fill('\u0000')
+                endBusy()
             }
+        }
+    }
+
+    fun deleteSnapshot(snapshot: SnapshotEntity) {
+        launchAction {
+            repository.deleteSnapshot(snapshot.snapshotId)
+                .onSuccess { showToast("Deleted '${snapshot.label}'", isError = false) }
+                .onFailure { showToast(it.message ?: "Failed to delete snapshot", isError = true) }
         }
     }
 
     fun restoreSnapshot(snapshot: SnapshotEntity, passphrase: String) {
         val chars = if (snapshot.encrypted && passphrase.isNotEmpty()) passphrase.toCharArray() else null
-        _uiState.update { it.copy(pendingRestoreSnapshot = null, snapshotSheetVmId = null) }
-        launchAction(successMessage = "Restored snapshot '${snapshot.label}'") {
+        viewModelScope.launch {
+            beginBusy()
+            _uiState.update { it.copy(restoreError = null) }
             try {
                 repository.restoreSnapshot(snapshot.snapshotId, chars)
+                _uiState.update { it.copy(pendingRestoreSnapshot = null, restoreError = null, snapshotSheetVmId = null) }
+                showToast("Restored snapshot '${snapshot.label}'", isError = false)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Exception) {
+                // Keep dialog open so user can retry passphrase immediately!
+                _uiState.update { it.copy(restoreError = e.message ?: "Decryption or restore failed") }
             } finally {
                 chars?.fill('\u0000')
+                endBusy()
             }
         }
     }
@@ -342,14 +431,35 @@ class ConcordeHostViewModel(
     }
 
     fun startOtaDownloadAndInstall(release: RomReleaseEntry) {
-        launchAction(successMessage = "ConcordeOS ${release.version} download started") {
-            repository.startOtaDownloadAndInstall(release)
+        val targetVmId = resolveActiveVm()?.id
+        launchAction {
+            repository.startOtaDownloadAndInstall(release, targetVmId = targetVmId)
+            when (val st = repository.otaState.value) {
+                is OtaDownloadState.Installed ->
+                    showToast("ConcordeOS ${st.version} installed", isError = false)
+                is OtaDownloadState.Error ->
+                    showToast(st.reason, isError = true)
+                else -> Unit
+            }
         }
     }
 
+    fun cancelActiveOta() {
+        repository.cancelActiveOta()
+        showToast("OTA transfer cancelled", isError = false)
+    }
+
     fun sideloadLocalArchive(displayName: String, inputStreamProvider: () -> InputStream) {
-        launchAction(successMessage = "Sideloaded $displayName") {
-            repository.sideloadLocalArchive(displayName, inputStreamProvider)
+        val targetVmId = resolveActiveVm()?.id
+        launchAction {
+            repository.sideloadLocalArchive(displayName, inputStreamProvider, targetVmId = targetVmId)
+            when (val st = repository.otaState.value) {
+                is OtaDownloadState.Installed ->
+                    showToast("Sideloaded $displayName", isError = false)
+                is OtaDownloadState.Error ->
+                    showToast(st.reason, isError = true)
+                else -> Unit
+            }
         }
     }
 
@@ -363,9 +473,11 @@ class ConcordeHostViewModel(
         }
     }
 
-    fun dropFileToGuestShare(vmId: String, fileName: String, bytes: ByteArray) {
-        launchAction(successMessage = "Sent $fileName to /sdcard/ConcordeShare") {
-            repository.dropFileToGuestShare(vmId, fileName, bytes)
+    fun dropFileToGuestShareStream(vmId: String, fileName: String, inputStreamProvider: () -> InputStream) {
+        launchAction {
+            repository.dropFileToGuestShareStream(vmId, fileName, inputStreamProvider)
+                .onSuccess { showToast("Sent ${it.fileName} to /sdcard/ConcordeShare", isError = false) }
+                .onFailure { showToast(it.message ?: "File drop failed", isError = true) }
         }
     }
 
@@ -406,12 +518,25 @@ class ConcordeHostViewModel(
         return list.firstOrNull { it.id == currentId } ?: list.firstOrNull()
     }
 
+    private fun beginBusy() {
+        if (activeActionCount.incrementAndGet() == 1) {
+            _uiState.update { it.copy(isBusy = true) }
+        }
+    }
+
+    private fun endBusy() {
+        if (activeActionCount.decrementAndGet() <= 0) {
+            activeActionCount.set(0)
+            _uiState.update { it.copy(isBusy = false) }
+        }
+    }
+
     private fun launchAction(
         successMessage: String? = null,
         block: suspend () -> Unit,
     ) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isBusy = true) }
+            beginBusy()
             try {
                 block()
                 if (!successMessage.isNullOrBlank()) {
@@ -419,10 +544,10 @@ class ConcordeHostViewModel(
                 }
             } catch (ce: CancellationException) {
                 throw ce
-            } catch (error: Throwable) {
+            } catch (error: Exception) {
                 showToast(error.message ?: "Operation failed", isError = true)
             } finally {
-                _uiState.update { it.copy(isBusy = false) }
+                endBusy()
             }
         }
     }
@@ -477,10 +602,12 @@ internal fun formatByteCount(bytes: Long): String {
     }
 }
 
-internal fun formatShortTimestamp(epochMs: Long): String {
-    val sdf = SimpleDateFormat("MMM d, HH:mm", Locale.US)
-    return sdf.format(Date(epochMs))
+private val shortDateFormat = ThreadLocal.withInitial {
+    SimpleDateFormat("MMM d, HH:mm", Locale.US)
 }
+
+internal fun formatShortTimestamp(epochMs: Long): String =
+    shortDateFormat.get()?.format(Date(epochMs)).orEmpty()
 
 internal fun parseAccentColor(hex: String, fallback: Color = Color(0xFFEB0028)): Color {
     return runCatching {

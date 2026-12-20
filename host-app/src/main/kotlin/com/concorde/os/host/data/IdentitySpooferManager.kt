@@ -1,5 +1,6 @@
 package com.concorde.os.host.data
 
+import android.util.Log
 import com.concorde.os.engine.ConcordeNativeBridge
 import com.concorde.os.protocol.ConcordeControlMessage
 import com.concorde.os.protocol.ConcordeJson
@@ -10,6 +11,7 @@ import java.io.FileOutputStream
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
+import java.util.UUID
 
 /**
  * Persists and broadcasts guest hardware identity spoof overlays (`spoof.prop` &
@@ -39,6 +41,8 @@ class IdentitySpooferManager {
      */
     fun parseProfile(profileJson: String): HardwareSpoofProfile = runCatching {
         ConcordeJson.json.decodeFromString(HardwareSpoofProfile.serializer(), profileJson)
+    }.onFailure { err ->
+        runCatching { Log.w(TAG, "Failed to parse spoof profile JSON; using ONEPLUS_15 default", err) }
     }.getOrDefault(HardwareSpoofPresets.ONEPLUS_15)
 
     /**
@@ -76,24 +80,33 @@ class IdentitySpooferManager {
 
     private fun writeTextAtomically(target: File, content: String) {
         target.parentFile?.mkdirs()
-        val tempFile = File(target.parentFile, ".${target.name}.tmp")
-        FileOutputStream(tempFile).use { fos ->
-            fos.write(content.toByteArray(StandardCharsets.UTF_8))
-            fos.fd.sync()
-        }
+        val tempFile = File(target.parentFile, ".${target.name}.${UUID.randomUUID()}.tmp")
         try {
-            Files.move(
-                tempFile.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-                StandardCopyOption.ATOMIC_MOVE,
-            )
-        } catch (_: Exception) {
-            Files.move(
-                tempFile.toPath(),
-                target.toPath(),
-                StandardCopyOption.REPLACE_EXISTING,
-            )
+            FileOutputStream(tempFile).use { fos ->
+                fos.write(content.toByteArray(StandardCharsets.UTF_8))
+                fos.fd.sync()
+            }
+            try {
+                Files.move(
+                    tempFile.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                    StandardCopyOption.ATOMIC_MOVE,
+                )
+            } catch (_: Exception) {
+                Files.move(
+                    tempFile.toPath(),
+                    target.toPath(),
+                    StandardCopyOption.REPLACE_EXISTING,
+                )
+            }
+        } catch (t: Throwable) {
+            tempFile.delete()
+            throw t
         }
+    }
+
+    companion object {
+        private const val TAG = "IdentitySpooferManager"
     }
 }

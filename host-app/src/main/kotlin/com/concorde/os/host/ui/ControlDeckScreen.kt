@@ -1,43 +1,59 @@
 package com.concorde.os.host.ui
 
+import android.text.format.DateFormat
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.DarkMode
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FontDownload
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Restore
 import androidx.compose.material.icons.rounded.Save
 import androidx.compose.material.icons.rounded.Security
@@ -45,11 +61,13 @@ import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -74,8 +92,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -83,18 +103,24 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.concorde.os.design.components.AnimatedRedOneCounter
 import com.concorde.os.design.components.OxygenBentoTile
 import com.concorde.os.design.components.OxygenGroupedCard
 import com.concorde.os.design.components.OxygenHairlineDivider
 import com.concorde.os.design.glass.OxygenGlassSurface
 import com.concorde.os.design.motion.RefractiveRingUnlock
+import com.concorde.os.design.motion.oxygenEntranceReveal
+import com.concorde.os.design.motion.oxygenPressScale
 import com.concorde.os.design.motion.oxygenRubberBandOverscroll
+import com.concorde.os.design.motion.oxygenShimmer
 import com.concorde.os.design.theme.FluxClockFontStyle
+import com.concorde.os.design.theme.OnePlusClockText
 import com.concorde.os.design.theme.OxygenShapes
 import com.concorde.os.design.theme.OxygenSpacing
 import com.concorde.os.design.theme.OxygenTheme
-import com.concorde.os.design.theme.OnePlusClockText
 import com.concorde.os.design.theme.RedOneText
+import com.concorde.os.design.theme.oxygenOnAccent
+import com.concorde.os.design.theme.oxygenSemanticText
 import com.concorde.os.host.data.SnapshotEntity
 import com.concorde.os.host.data.VmInstanceEntity
 import com.concorde.os.protocol.ConcordeControlMessage.TrinityTelemetryEvent
@@ -118,19 +144,28 @@ fun ControlDeckScreen(
     liveTelemetry: Map<String, TrinityTelemetryEvent>,
     modifier: Modifier = Modifier,
 ) {
+    val context = LocalContext.current
+    val isDark = OxygenTheme.colors.isDark
     val hasFluidPill = fluidCloud.primaryAlert != null
-    val topPadding = if (hasFluidPill) 60.dp else 14.dp
+    val topPadding = if (hasFluidPill) 64.dp else 14.dp
+    val is24Hour = remember(context) { DateFormat.is24HourFormat(context) }
 
-    var currentTimeText by remember { mutableStateOf(formatNowClock()) }
-    LaunchedEffect(Unit) {
+    var currentTimeText by remember(is24Hour) { mutableStateOf(formatNowClock(is24Hour)) }
+    LaunchedEffect(is24Hour) {
         while (true) {
-            currentTimeText = formatNowClock()
-            delay(15_000L)
+            currentTimeText = formatNowClock(is24Hour)
+            val now = System.currentTimeMillis()
+            val delayMs = (60_000L - (now % 60_000L)).coerceIn(1_000L, 60_000L)
+            delay(delayMs)
         }
     }
 
     val runningCount = remember(instances) { instances.count { isVmRunning(it.state) } }
     val totalRamMb = remember(instances) { instances.sumOf { it.allocatedRamMb } }
+
+    val semanticEmerald = oxygenSemanticText(OxygenTheme.colors.trinityEmerald, isDark)
+    val semanticBlue = oxygenSemanticText(OxygenTheme.colors.oxygenBlue, isDark)
+    val semanticRed = oxygenSemanticText(OxygenTheme.colors.signatureRed, isDark)
 
     Box(
         modifier = modifier
@@ -141,6 +176,7 @@ fun ControlDeckScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .displayCutoutPadding()
                 .oxygenRubberBandOverscroll(),
             contentPadding = PaddingValues(
                 start = OxygenSpacing.screenGutter,
@@ -153,7 +189,9 @@ fun ControlDeckScreen(
             // Header + quick OLED/Light & Flux font toggles
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .oxygenEntranceReveal(index = 0, replayKey = "deck_hdr"),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -162,16 +200,22 @@ fun ControlDeckScreen(
                             text = "ConcordeOS",
                             style = OxygenTheme.typography.headlineLarge,
                             baseColor = OxygenTheme.colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         RedOneText(
                             text = "OxygenOS 16 • Hypervisor Deck",
                             style = OxygenTheme.typography.labelMedium,
                             baseColor = OxygenTheme.colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
 
+                    Spacer(modifier = Modifier.width(8.dp))
+
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         HeaderIconChip(
@@ -186,11 +230,16 @@ fun ControlDeckScreen(
                             active = !uiState.darkTheme,
                             onClick = viewModel::toggleDarkTheme,
                         )
+                        val addInteraction = remember { MutableInteractionSource() }
                         Surface(
                             modifier = Modifier
-                                .size(38.dp)
+                                .size(44.dp)
+                                .oxygenPressScale(addInteraction, pressedScale = 0.90f)
                                 .clip(CircleShape)
-                                .clickable { viewModel.setNewInstanceSheetVisible(true) },
+                                .clickable(
+                                    interactionSource = addInteraction,
+                                    indication = null,
+                                ) { viewModel.setNewInstanceSheetVisible(true) },
                             color = OxygenTheme.colors.signatureRed,
                             shape = CircleShape,
                         ) {
@@ -199,7 +248,7 @@ fun ControlDeckScreen(
                                     imageVector = Icons.Rounded.Add,
                                     contentDescription = "New VM Instance",
                                     tint = Color.White,
-                                    modifier = Modifier.size(20.dp),
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                         }
@@ -207,10 +256,12 @@ fun ControlDeckScreen(
                 }
             }
 
-            // Hero Flux Clock + Hypervisor summary bento strip
+            // Hero Flux Clock + Hypervisor summary bento strip with subtle specular shimmer
             item {
                 Surface(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .oxygenEntranceReveal(index = 1, replayKey = "deck_hero"),
                     shape = OxygenShapes.bentoShape,
                     color = OxygenTheme.colors.elevatedCard,
                     tonalElevation = 0.dp,
@@ -218,13 +269,22 @@ fun ControlDeckScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .oxygenShimmer(
+                                enabled = runningCount > 0,
+                                highlightColor = if (isDark) {
+                                    Color.White.copy(alpha = 0.06f)
+                                } else {
+                                    OxygenTheme.colors.signatureRed.copy(alpha = 0.05f)
+                                },
+                                durationMs = 2800,
+                            )
                             .background(
                                 Brush.radialGradient(
                                     colors = listOf(
-                                        OxygenTheme.colors.signatureRed.copy(alpha = if (OxygenTheme.colors.isDark) 0.16f else 0.08f),
+                                        OxygenTheme.colors.signatureRed.copy(alpha = if (isDark) 0.18f else 0.09f),
                                         Color.Transparent,
                                     ),
-                                    radius = 540f,
+                                    radius = 560f,
                                 ),
                             )
                             .padding(20.dp),
@@ -234,10 +294,10 @@ fun ControlDeckScreen(
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            Column {
+                            Column(modifier = Modifier.weight(1f)) {
                                 OnePlusClockText(
                                     timeText = currentTimeText,
-                                    fontSize = 48.sp,
+                                    fontSize = 46.sp,
                                     fontWeight = FontWeight.Light,
                                 )
                                 Spacer(modifier = Modifier.height(2.dp))
@@ -249,8 +309,12 @@ fun ControlDeckScreen(
                                     },
                                     style = OxygenTheme.typography.bodySmall,
                                     color = OxygenTheme.colors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
+
+                            Spacer(modifier = Modifier.width(12.dp))
 
                             Column(
                                 horizontalAlignment = Alignment.End,
@@ -259,7 +323,7 @@ fun ControlDeckScreen(
                                 StatusPillBadge(
                                     text = "$runningCount / ${instances.size} Live",
                                     accent = if (runningCount > 0) {
-                                        OxygenTheme.colors.trinityEmerald
+                                        semanticEmerald
                                     } else {
                                         OxygenTheme.colors.textTertiary
                                     },
@@ -267,7 +331,7 @@ fun ControlDeckScreen(
                                 )
                                 StatusPillBadge(
                                     text = "${totalRamMb / 1024} GB Pool",
-                                    accent = OxygenTheme.colors.oxygenBlue,
+                                    accent = semanticBlue,
                                     icon = Icons.Rounded.Memory,
                                 )
                             }
@@ -276,14 +340,18 @@ fun ControlDeckScreen(
                 }
             }
 
-            // Compact 2x2 Bento quick-metrics row
+            // Equal-height 2-column Bento quick-metrics row
             item {
                 val primaryVm = viewModel.resolveActiveVm(instances)
                 val primaryTelemetry = primaryVm?.let { liveTelemetry[it.id] }
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(IntrinsicSize.Min)
+                        .oxygenEntranceReveal(index = 2, replayKey = "deck_bento"),
                     horizontalArrangement = Arrangement.spacedBy(OxygenSpacing.cardGap),
                 ) {
+                    val fpsTileInteraction = remember { MutableInteractionSource() }
                     OxygenBentoTile(
                         label = "Trinity FPS",
                         value = "${primaryTelemetry?.fps ?: primaryVm?.fpsCap ?: 120} Hz",
@@ -293,26 +361,31 @@ fun ControlDeckScreen(
                             "Adaptive cap"
                         },
                         icon = Icons.Rounded.Speed,
-                        accentColor = OxygenTheme.colors.trinityEmerald,
+                        accentColor = semanticEmerald,
                         progress = if (primaryTelemetry != null) {
                             (primaryTelemetry.fps.toFloat() / 120f).coerceIn(0f, 1f)
                         } else {
                             1f
                         },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .oxygenPressScale(fpsTileInteraction, pressedScale = 0.97f),
                     )
+                    val rootTileInteraction = remember { MutableInteractionSource() }
                     OxygenBentoTile(
                         label = "Root Engine",
                         value = if (primaryVm?.rootEnabled == true) "concorde-sud" else "Isolated",
                         subtitle = if (primaryVm?.stealthUnmount == true) {
                             "Stealth Unmount ON"
                         } else {
-                            "Fluid Cloud prompt"
+                            "Tap to test prompt"
                         },
                         icon = Icons.Rounded.Security,
-                        accentColor = OxygenTheme.colors.signatureRed,
+                        accentColor = semanticRed,
                         useRedOneValue = false,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .oxygenPressScale(rootTileInteraction, pressedScale = 0.97f),
                         onClick = {
                             primaryVm?.let {
                                 viewModel.triggerSimulatedRootPrompt(it.id)
@@ -327,6 +400,7 @@ fun ControlDeckScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .oxygenEntranceReveal(index = 3, replayKey = "deck_sec")
                         .padding(top = 4.dp, start = 4.dp, end = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
@@ -335,56 +409,95 @@ fun ControlDeckScreen(
                         text = "Virtual Instances",
                         style = OxygenTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         color = OxygenTheme.colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
                     )
+                    val newLinkInteraction = remember { MutableInteractionSource() }
                     Text(
                         text = "+ New Instance",
                         style = OxygenTheme.typography.labelLarge,
-                        color = OxygenTheme.colors.signatureRed,
+                        color = semanticRed,
                         modifier = Modifier
+                            .oxygenPressScale(newLinkInteraction, pressedScale = 0.94f)
                             .clip(CircleShape)
-                            .clickable { viewModel.setNewInstanceSheetVisible(true) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            .clickable(
+                                interactionSource = newLinkInteraction,
+                                indication = null,
+                            ) { viewModel.setNewInstanceSheetVisible(true) }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
                     )
                 }
             }
 
             if (instances.isEmpty()) {
                 item {
-                    OxygenGroupedCard {
+                    val initErr = uiState.initError
+                    OxygenGroupedCard(
+                        modifier = Modifier.oxygenEntranceReveal(index = 4, replayKey = "deck_empty"),
+                    ) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .padding(vertical = 28.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Smartphone,
+                                imageVector = if (initErr != null) Icons.Rounded.ErrorOutline else Icons.Rounded.Smartphone,
                                 contentDescription = null,
-                                tint = OxygenTheme.colors.textTertiary,
+                                tint = if (initErr != null) semanticRed else OxygenTheme.colors.textTertiary,
                                 modifier = Modifier.size(36.dp),
                             )
-                            Spacer(modifier = Modifier.height(10.dp))
                             Text(
-                                text = "Initializing ConcordeOS Container...",
+                                text = if (initErr != null) {
+                                    "Could Not Initialize Hypervisor"
+                                } else {
+                                    "Initializing ConcordeOS Container..."
+                                },
                                 style = OxygenTheme.typography.titleSmall,
                                 color = OxygenTheme.colors.textPrimary,
+                                textAlign = TextAlign.Center,
                             )
-                            Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Tap + New Instance to provision another isolated ARM64 VM.",
+                                text = initErr ?: "Tap + New Instance to provision another isolated ARM64 VM.",
                                 style = OxygenTheme.typography.bodySmall,
                                 color = OxygenTheme.colors.textSecondary,
                                 textAlign = TextAlign.Center,
                             )
+                            if (initErr != null) {
+                                Spacer(modifier = Modifier.height(4.dp))
+                                Button(
+                                    onClick = viewModel::retryInitDefaultInstance,
+                                    shape = CircleShape,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = OxygenTheme.colors.signatureRed,
+                                        contentColor = Color.White,
+                                    ),
+                                    modifier = Modifier.heightIn(min = 48.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = "Retry Initialization",
+                                        style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             } else {
-                items(instances, key = { it.id }) { vm ->
+                itemsIndexed(instances, key = { _, vm -> vm.id }) { idx, vm ->
                     VmInstanceCard(
                         vm = vm,
                         selected = vm.id == uiState.selectedVmId,
                         telemetry = liveTelemetry[vm.id],
+                        entranceIndex = (idx + 4).coerceAtMost(8),
                         onSelect = { viewModel.selectVm(vm.id) },
                         onBootOrEnter = {
                             if (isVmRunning(vm.state)) {
@@ -393,7 +506,7 @@ fun ControlDeckScreen(
                                 viewModel.bootInstance(vm.id, openViewport = true)
                             }
                         },
-                        onStop = { viewModel.stopInstance(vm.id) },
+                        onStop = { viewModel.requestStopConfirmation(vm.id) },
                         onSnapshot = { viewModel.openSnapshotSheet(vm.id) },
                         onConfigure = { viewModel.openSettingsFor(vm.id) },
                     )
@@ -436,6 +549,7 @@ fun ControlDeckScreen(
     uiState.pendingRestoreSnapshot?.let { snapshot ->
         RestoreSnapshotRefractiveDialog(
             snapshot = snapshot,
+            errorMessage = uiState.restoreError,
             onConfirmRestore = { passphrase -> viewModel.restoreSnapshot(snapshot, passphrase) },
             onDismiss = viewModel::dismissRestoreDialog,
         )
@@ -447,44 +561,71 @@ private fun VmInstanceCard(
     vm: VmInstanceEntity,
     selected: Boolean,
     telemetry: TrinityTelemetryEvent?,
+    entranceIndex: Int,
     onSelect: () -> Unit,
     onBootOrEnter: () -> Unit,
     onStop: () -> Unit,
     onSnapshot: () -> Unit,
     onConfigure: () -> Unit,
 ) {
+    val isDark = OxygenTheme.colors.isDark
     val running = isVmRunning(vm.state)
     val transitioning = isVmTransitioning(vm.state)
+    val isError = vm.state.equals("ERROR", ignoreCase = true)
     val profile = remember(vm.spoofProfileJson) { parseSpoofProfileOrDefault(vm.spoofProfileJson) }
 
-    // Smooth local 1Hz uptime counter when running
-    var liveUptimeSeconds by remember(vm.id, vm.uptimeSeconds, running) {
-        mutableLongStateOf(vm.uptimeSeconds)
+    // Accurate bootTimestampMs-backed 1Hz uptime counter
+    var liveUptimeSeconds by remember(vm.id, vm.uptimeSeconds, vm.bootTimestampMs, running) {
+        val elapsed = if (running && vm.bootTimestampMs > 0L) {
+            ((System.currentTimeMillis() - vm.bootTimestampMs) / 1_000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        mutableLongStateOf(vm.uptimeSeconds + elapsed)
     }
-    LaunchedEffect(vm.id, running, vm.uptimeSeconds) {
-        liveUptimeSeconds = vm.uptimeSeconds
-        while (running) {
+    LaunchedEffect(vm.id, running, vm.uptimeSeconds, vm.bootTimestampMs) {
+        while (true) {
+            val elapsed = if (running && vm.bootTimestampMs > 0L) {
+                ((System.currentTimeMillis() - vm.bootTimestampMs) / 1_000L).coerceAtLeast(0L)
+            } else {
+                0L
+            }
+            liveUptimeSeconds = vm.uptimeSeconds + elapsed
+            if (!running) break
             delay(1_000L)
-            liveUptimeSeconds += 1L
         }
     }
 
-    val pulseTransition = rememberInfiniteTransition(label = "VmStatePulse_${vm.id}")
-    val pulseAlpha by pulseTransition.animateFloat(
-        initialValue = 0.45f,
-        targetValue = 1.0f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 850, easing = LinearEasing),
-            repeatMode = RepeatMode.Reverse,
-        ),
-        label = "PulseDotAlpha",
-    )
+    val pulseAlpha = if (running || transitioning) {
+        val pulseTransition = rememberInfiniteTransition(label = "VmStatePulse_${vm.id}")
+        val animated by pulseTransition.animateFloat(
+            initialValue = 0.45f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 850, easing = LinearEasing),
+                repeatMode = RepeatMode.Reverse,
+            ),
+            label = "PulseDotAlpha",
+        )
+        animated
+    } else {
+        1f
+    }
 
-    val stateColor = when {
+    val rawStateColor = when {
         running -> OxygenTheme.colors.trinityEmerald
         transitioning -> OxygenTheme.colors.warningAmber
+        isError -> OxygenTheme.colors.signatureRed
         else -> OxygenTheme.colors.textTertiary
     }
+    val textStateColor = when {
+        running || transitioning || isError -> oxygenSemanticText(rawStateColor, isDark)
+        else -> OxygenTheme.colors.textTertiary
+    }
+    val semanticEmerald = oxygenSemanticText(OxygenTheme.colors.trinityEmerald, isDark)
+    val semanticAmber = oxygenSemanticText(OxygenTheme.colors.warningAmber, isDark)
+    val semanticBlue = oxygenSemanticText(OxygenTheme.colors.oxygenBlue, isDark)
+    val semanticRed = oxygenSemanticText(OxygenTheme.colors.signatureRed, isDark)
 
     val cardBorder = if (selected) {
         OxygenTheme.colors.signatureRed.copy(alpha = 0.45f)
@@ -492,12 +633,15 @@ private fun VmInstanceCard(
         Color.Transparent
     }
 
+    val cardInteraction = remember { MutableInteractionSource() }
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .oxygenEntranceReveal(index = entranceIndex, replayKey = vm.id)
+            .oxygenPressScale(cardInteraction, pressedScale = 0.985f)
             .clip(OxygenShapes.bentoShape)
             .border(width = 1.dp, color = cardBorder, shape = OxygenShapes.bentoShape)
-            .clickable(onClick = onSelect),
+            .clickable(interactionSource = cardInteraction, indication = null, onClick = onSelect),
         shape = OxygenShapes.bentoShape,
         color = OxygenTheme.colors.elevatedCard,
         tonalElevation = 0.dp,
@@ -505,6 +649,11 @@ private fun VmInstanceCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .oxygenShimmer(
+                    enabled = transitioning,
+                    highlightColor = OxygenTheme.colors.warningAmber.copy(alpha = if (isDark) 0.12f else 0.10f),
+                    durationMs = 1500,
+                )
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
@@ -523,9 +672,7 @@ private fun VmInstanceCard(
                             modifier = Modifier
                                 .size(9.dp)
                                 .clip(CircleShape)
-                                .background(
-                                    stateColor.copy(alpha = if (running || transitioning) pulseAlpha else 1f),
-                                ),
+                                .background(rawStateColor.copy(alpha = pulseAlpha)),
                         )
                         Text(
                             text = vm.name,
@@ -533,17 +680,20 @@ private fun VmInstanceCard(
                             color = OxygenTheme.colors.textPrimary,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                     }
                     Spacer(modifier = Modifier.height(4.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         RedOneText(
                             text = vm.romVersion,
                             style = OxygenTheme.typography.labelSmall,
                             baseColor = OxygenTheme.colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = "•",
@@ -553,19 +703,23 @@ private fun VmInstanceCard(
                         Text(
                             text = vm.state.uppercase(Locale.US),
                             style = OxygenTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                            color = stateColor,
+                            color = textStateColor,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
                 }
 
-                // Live RedOne uptime counter
+                Spacer(modifier = Modifier.width(8.dp))
+
+                // Live rolling RedOne uptime counter
                 Column(horizontalAlignment = Alignment.End) {
                     Text(
                         text = "UPTIME",
                         style = OxygenTheme.typography.labelSmall,
                         color = OxygenTheme.colors.textTertiary,
                     )
-                    RedOneText(
+                    AnimatedRedOneCounter(
                         text = formatUptimeHms(liveUptimeSeconds),
                         style = OxygenTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
                         baseColor = OxygenTheme.colors.textPrimary,
@@ -573,7 +727,7 @@ private fun VmInstanceCard(
                 }
             }
 
-            // Trinity Engine live chips (#1DB954 emerald accent)
+            // Trinity Engine live chips
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -592,17 +746,13 @@ private fun VmInstanceCard(
                 }
                 val fpsText = "${telemetry?.fps ?: vm.fpsCap} FPS"
 
-                TelemetryChip(text = cpuText, accent = OxygenTheme.colors.trinityEmerald)
-                TelemetryChip(text = ramText, accent = OxygenTheme.colors.trinityEmerald)
-                TelemetryChip(text = fpsText, accent = OxygenTheme.colors.trinityEmerald)
+                TelemetryChip(text = cpuText, accent = semanticEmerald)
+                TelemetryChip(text = ramText, accent = semanticEmerald)
+                TelemetryChip(text = fpsText, accent = semanticEmerald)
                 if (telemetry != null) {
                     TelemetryChip(
                         text = String.format(Locale.US, "%.0f°C", telemetry.thermalCelsius),
-                        accent = if (telemetry.thermalCelsius >= 44f) {
-                            OxygenTheme.colors.warningAmber
-                        } else {
-                            OxygenTheme.colors.oxygenBlue
-                        },
+                        accent = if (telemetry.thermalCelsius >= 44f) semanticAmber else semanticBlue,
                     )
                 }
             }
@@ -617,20 +767,20 @@ private fun VmInstanceCard(
                 if (vm.rootEnabled) {
                     StatusPillBadge(
                         text = "Root • concorde-sud",
-                        accent = OxygenTheme.colors.signatureRed,
+                        accent = semanticRed,
                         icon = Icons.Rounded.Security,
                     )
                 }
                 if (vm.stealthUnmount) {
                     StatusPillBadge(
                         text = "Stealth Unmount",
-                        accent = OxygenTheme.colors.warningAmber,
+                        accent = semanticAmber,
                         icon = Icons.Rounded.VisibilityOff,
                     )
                 }
                 StatusPillBadge(
                     text = "${profile.manufacturer} ${profile.model}",
-                    accent = OxygenTheme.colors.oxygenBlue,
+                    accent = semanticBlue,
                     icon = Icons.Rounded.Smartphone,
                 )
             }
@@ -643,17 +793,23 @@ private fun VmInstanceCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                val bootInteraction = remember { MutableInteractionSource() }
+                val primaryBtnBg = if (running) {
+                    OxygenTheme.colors.trinityEmerald
+                } else {
+                    OxygenTheme.colors.signatureRed
+                }
                 Button(
                     onClick = onBootOrEnter,
-                    modifier = Modifier.weight(1f),
+                    interactionSource = bootInteraction,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 48.dp)
+                        .oxygenPressScale(bootInteraction, pressedScale = 0.96f),
                     shape = CircleShape,
                     colors = ButtonDefaults.buttonColors(
-                        containerColor = if (running) {
-                            OxygenTheme.colors.trinityEmerald
-                        } else {
-                            OxygenTheme.colors.signatureRed
-                        },
-                        contentColor = if (running) Color.Black else Color.White,
+                        containerColor = primaryBtnBg,
+                        contentColor = oxygenOnAccent(primaryBtnBg),
                     ),
                     contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
                 ) {
@@ -664,9 +820,14 @@ private fun VmInstanceCard(
                     )
                     Spacer(modifier = Modifier.width(6.dp))
                     Text(
-                        text = if (running) "Enter Viewport" else "Boot VM",
+                        text = when {
+                            running -> "Enter Viewport"
+                            transitioning -> "Booting..."
+                            else -> "Boot VM"
+                        },
                         style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -674,7 +835,7 @@ private fun VmInstanceCard(
                     ActionIconButton(
                         icon = Icons.Rounded.Stop,
                         contentDescription = "Stop VM",
-                        tint = OxygenTheme.colors.signatureRed,
+                        tint = semanticRed,
                         onClick = onStop,
                     )
                 }
@@ -704,11 +865,14 @@ private fun HeaderIconChip(
     active: Boolean,
     onClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val activeInk = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark)
     Surface(
         modifier = Modifier
-            .size(38.dp)
+            .size(44.dp)
+            .oxygenPressScale(interaction, pressedScale = 0.90f)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         color = if (active) {
             OxygenTheme.colors.signatureRed.copy(alpha = 0.16f)
         } else {
@@ -720,8 +884,8 @@ private fun HeaderIconChip(
             Icon(
                 imageVector = icon,
                 contentDescription = contentDescription,
-                tint = if (active) OxygenTheme.colors.signatureRed else OxygenTheme.colors.textPrimary,
-                modifier = Modifier.size(19.dp),
+                tint = if (active) activeInk else OxygenTheme.colors.textPrimary,
+                modifier = Modifier.size(20.dp),
             )
         }
     }
@@ -734,11 +898,13 @@ private fun ActionIconButton(
     tint: Color,
     onClick: () -> Unit,
 ) {
+    val interaction = remember { MutableInteractionSource() }
     Surface(
         modifier = Modifier
-            .size(40.dp)
+            .size(48.dp)
+            .oxygenPressScale(interaction, pressedScale = 0.90f)
             .clip(CircleShape)
-            .clickable(onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         color = OxygenTheme.colors.secondaryContainer,
         shape = CircleShape,
     ) {
@@ -747,7 +913,7 @@ private fun ActionIconButton(
                 imageVector = icon,
                 contentDescription = contentDescription,
                 tint = tint,
-                modifier = Modifier.size(19.dp),
+                modifier = Modifier.size(20.dp),
             )
         }
     }
@@ -767,6 +933,8 @@ private fun TelemetryChip(
             style = OxygenTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
             baseColor = accent,
             redColor = accent,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
             modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
         )
     }
@@ -800,6 +968,7 @@ internal fun StatusPillBadge(
                 style = OxygenTheme.typography.labelSmall.copy(fontWeight = FontWeight.Medium),
                 color = accent,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }
@@ -818,6 +987,7 @@ private fun NewInstanceModalSheet(
     var ramMb by remember { mutableFloatStateOf(6144f) }
     var fpsCap by remember { mutableIntStateOf(120) }
     var selectedPreset by remember { mutableStateOf(HardwareSpoofPresets.ONEPLUS_15) }
+    val snappedRam = ((ramMb / 512f).roundToInt() * 512).coerceIn(4096, 12288)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -829,8 +999,11 @@ private fun NewInstanceModalSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .imePadding()
+                .navigationBarsPadding()
                 .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
+                .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
             RedOneText(
@@ -876,14 +1049,15 @@ private fun NewInstanceModalSheet(
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = "Allocated RAM",
                         style = OxygenTheme.typography.labelMedium,
                         color = OxygenTheme.colors.textSecondary,
                     )
-                    RedOneText(
-                        text = "${((ramMb / 512f).roundToInt() * 512)} MB",
+                    AnimatedRedOneCounter(
+                        text = "$snappedRam MB",
                         style = OxygenTheme.typography.labelLarge,
                         baseColor = OxygenTheme.colors.textPrimary,
                     )
@@ -938,7 +1112,7 @@ private fun NewInstanceModalSheet(
                     HardwareSpoofPresets.ALL_PRESETS.forEach { preset ->
                         SelectablePill(
                             label = preset.profileName,
-                            selected = selectedPreset.model == preset.model,
+                            selected = selectedPreset.profileName == preset.profileName,
                             accent = OxygenTheme.colors.signatureRed,
                             onClick = { selectedPreset = preset },
                         )
@@ -946,14 +1120,16 @@ private fun NewInstanceModalSheet(
                 }
             }
 
+            val createInteraction = remember { MutableInteractionSource() }
             Button(
                 onClick = {
-                    val snappedRam = ((ramMb / 512f).roundToInt() * 512).coerceIn(4096, 12288)
                     onCreate(name, selectedMode, snappedRam, fpsCap, selectedPreset)
                 },
+                interactionSource = createInteraction,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(50.dp),
+                    .height(50.dp)
+                    .oxygenPressScale(createInteraction, pressedScale = 0.97f),
                 shape = CircleShape,
                 colors = ButtonDefaults.buttonColors(
                     containerColor = OxygenTheme.colors.signatureRed,
@@ -980,9 +1156,18 @@ private fun SnapshotManagerSheet(
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val snapshotsFlow = remember(vm.id) { viewModel.observeSnapshots(vm.id) }
     val snapshots by snapshotsFlow.collectAsStateWithLifecycle(initialValue = emptyList())
+    val isDark = OxygenTheme.colors.isDark
+    val semanticRed = oxygenSemanticText(OxygenTheme.colors.signatureRed, isDark)
+    val semanticBlue = oxygenSemanticText(OxygenTheme.colors.oxygenBlue, isDark)
 
     var label by remember { mutableStateOf("") }
     var passphrase by remember { mutableStateOf("") }
+    var confirmPassphrase by remember { mutableStateOf("") }
+    var showPassphrase by remember { mutableStateOf(false) }
+    var pendingDeleteId by remember { mutableStateOf<String?>(null) }
+    var passphraseError by remember { mutableStateOf<String?>(null) }
+
+    val passwordsMismatch = passphrase.isNotEmpty() && passphrase != confirmPassphrase
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -991,110 +1176,198 @@ private fun SnapshotManagerSheet(
         contentColor = OxygenTheme.colors.textPrimary,
         shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
     ) {
-        Column(
+        LazyColumn(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 28.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .heightIn(max = 580.dp)
+                .imePadding()
+                .navigationBarsPadding(),
+            contentPadding = PaddingValues(start = 20.dp, end = 20.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Column {
-                Text(
-                    text = "Snapshots • ${vm.name}",
-                    style = OxygenTheme.typography.headlineSmall,
-                    color = OxygenTheme.colors.textPrimary,
+            item {
+                Column {
+                    Text(
+                        text = "Snapshots • ${vm.name}",
+                        style = OxygenTheme.typography.headlineSmall,
+                        color = OxygenTheme.colors.textPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = "Optional Argon2id + AES-256-GCM encrypted backup vault",
+                        style = OxygenTheme.typography.bodySmall,
+                        color = OxygenTheme.colors.textSecondary,
+                    )
+                }
+            }
+
+            item {
+                OutlinedTextField(
+                    value = label,
+                    onValueChange = { label = it },
+                    label = { Text("Snapshot Label") },
+                    placeholder = { Text("e.g. Clean OxygenOS 16 Base") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = oxygenTextFieldColors(),
                 )
+            }
+
+            item {
+                OutlinedTextField(
+                    value = passphrase,
+                    onValueChange = {
+                        passphrase = it
+                        passphraseError = null
+                    },
+                    label = { Text("Argon2id Passphrase (Optional)") },
+                    placeholder = { Text("Leave blank for unencrypted archive") },
+                    singleLine = true,
+                    visualTransformation = if (showPassphrase) {
+                        VisualTransformation.None
+                    } else {
+                        PasswordVisualTransformation()
+                    },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Rounded.Lock,
+                            contentDescription = null,
+                            tint = if (passphrase.isNotEmpty()) semanticRed else OxygenTheme.colors.textTertiary,
+                        )
+                    },
+                    trailingIcon = {
+                        IconButton(onClick = { showPassphrase = !showPassphrase }) {
+                            Icon(
+                                imageVector = if (showPassphrase) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                contentDescription = if (showPassphrase) "Hide passphrase" else "Show passphrase",
+                                tint = OxygenTheme.colors.textSecondary,
+                            )
+                        }
+                    },
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(16.dp),
+                    colors = oxygenTextFieldColors(),
+                )
+            }
+
+            item {
+                AnimatedVisibility(
+                    visible = passphrase.isNotEmpty(),
+                    enter = fadeIn(),
+                    exit = fadeOut(),
+                ) {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        OutlinedTextField(
+                            value = confirmPassphrase,
+                            onValueChange = {
+                                confirmPassphrase = it
+                                passphraseError = null
+                            },
+                            label = { Text("Confirm Passphrase") },
+                            singleLine = true,
+                            isError = passwordsMismatch,
+                            visualTransformation = if (showPassphrase) {
+                                VisualTransformation.None
+                            } else {
+                                PasswordVisualTransformation()
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(16.dp),
+                            colors = oxygenTextFieldColors(),
+                        )
+                        if (passwordsMismatch) {
+                            Text(
+                                text = "Passphrases do not match",
+                                style = OxygenTheme.typography.labelSmall,
+                                color = semanticRed,
+                                modifier = Modifier.padding(start = 6.dp),
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (passphraseError != null) {
+                item {
+                    Text(
+                        text = passphraseError.orEmpty(),
+                        style = OxygenTheme.typography.labelSmall,
+                        color = semanticRed,
+                    )
+                }
+            }
+
+            item {
+                val saveInteraction = remember { MutableInteractionSource() }
+                Button(
+                    onClick = {
+                        if (passwordsMismatch) {
+                            passphraseError = "Confirm passphrase must match before saving"
+                            return@Button
+                        }
+                        viewModel.createSnapshot(vm.id, label, passphrase) { result ->
+                            if (result.isSuccess) {
+                                label = ""
+                                passphrase = ""
+                                confirmPassphrase = ""
+                                passphraseError = null
+                            }
+                        }
+                    },
+                    interactionSource = saveInteraction,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .oxygenPressScale(saveInteraction, pressedScale = 0.97f),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = OxygenTheme.colors.signatureRed,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Save,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = if (passphrase.isNotEmpty()) "Create Encrypted Snapshot" else "Create Snapshot",
+                        style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                    )
+                }
+            }
+
+            item { OxygenHairlineDivider() }
+
+            item {
                 Text(
-                    text = "Optional Argon2id + AES-256-GCM encrypted backup vault",
-                    style = OxygenTheme.typography.bodySmall,
+                    text = "Saved Snapshots (${snapshots.size})",
+                    style = OxygenTheme.typography.labelMedium,
                     color = OxygenTheme.colors.textSecondary,
                 )
             }
 
-            OutlinedTextField(
-                value = label,
-                onValueChange = { label = it },
-                label = { Text("Snapshot Label") },
-                placeholder = { Text("e.g. Clean OxygenOS 16 Base") },
-                singleLine = true,
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = oxygenTextFieldColors(),
-            )
-
-            OutlinedTextField(
-                value = passphrase,
-                onValueChange = { passphrase = it },
-                label = { Text("Argon2id Passphrase (Optional)") },
-                placeholder = { Text("Leave blank for unencrypted archive") },
-                singleLine = true,
-                visualTransformation = PasswordVisualTransformation(),
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = if (passphrase.isNotEmpty()) {
-                            OxygenTheme.colors.signatureRed
-                        } else {
-                            OxygenTheme.colors.textTertiary
-                        },
-                    )
-                },
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
-                colors = oxygenTextFieldColors(),
-            )
-
-            Button(
-                onClick = {
-                    viewModel.createSnapshot(vm.id, label, passphrase)
-                    label = ""
-                    passphrase = ""
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(48.dp),
-                shape = CircleShape,
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = OxygenTheme.colors.signatureRed,
-                    contentColor = Color.White,
-                ),
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Save,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = if (passphrase.isNotEmpty()) "Create Encrypted Snapshot" else "Create Snapshot",
-                    style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                )
-            }
-
-            OxygenHairlineDivider()
-
-            Text(
-                text = "Saved Snapshots (${snapshots.size})",
-                style = OxygenTheme.typography.labelMedium,
-                color = OxygenTheme.colors.textSecondary,
-            )
-
             if (snapshots.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 18.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "No snapshots saved for this instance yet.",
-                        style = OxygenTheme.typography.bodySmall,
-                        color = OxygenTheme.colors.textTertiary,
-                    )
+                item {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 18.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "No snapshots saved for this instance yet.",
+                            style = OxygenTheme.typography.bodySmall,
+                            color = OxygenTheme.colors.textTertiary,
+                        )
+                    }
                 }
             } else {
-                snapshots.take(6).forEach { snap ->
+                items(snapshots, key = { it.snapshotId }) { snap ->
+                    val armedDelete = pendingDeleteId == snap.snapshotId
                     Surface(
                         color = OxygenTheme.colors.secondaryContainer,
                         shape = RoundedCornerShape(16.dp),
@@ -1103,17 +1376,13 @@ private fun SnapshotManagerSheet(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 12.dp),
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Icon(
                                 imageVector = if (snap.encrypted) Icons.Rounded.Lock else Icons.Rounded.History,
                                 contentDescription = null,
-                                tint = if (snap.encrypted) {
-                                    OxygenTheme.colors.signatureRed
-                                } else {
-                                    OxygenTheme.colors.oxygenBlue
-                                },
+                                tint = if (snap.encrypted) semanticRed else semanticBlue,
                                 modifier = Modifier.size(20.dp),
                             )
                             Spacer(modifier = Modifier.width(10.dp))
@@ -1133,29 +1402,57 @@ private fun SnapshotManagerSheet(
                                     overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Spacer(modifier = Modifier.width(8.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            IconButton(
+                                onClick = {
+                                    if (armedDelete) {
+                                        pendingDeleteId = null
+                                        viewModel.deleteSnapshot(snap)
+                                    } else {
+                                        pendingDeleteId = snap.snapshotId
+                                    }
+                                },
+                                modifier = Modifier.size(44.dp),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    contentDescription = if (armedDelete) "Confirm delete snapshot" else "Delete snapshot",
+                                    tint = if (armedDelete) semanticRed else OxygenTheme.colors.textTertiary,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            val restoreInteraction = remember { MutableInteractionSource() }
                             Surface(
                                 color = OxygenTheme.colors.signatureRed.copy(alpha = 0.16f),
                                 shape = CircleShape,
                                 modifier = Modifier
+                                    .heightIn(min = 40.dp)
+                                    .oxygenPressScale(restoreInteraction, pressedScale = 0.94f)
                                     .clip(CircleShape)
-                                    .clickable { onSelectRestore(snap) },
+                                    .clickable(
+                                        interactionSource = restoreInteraction,
+                                        indication = null,
+                                    ) {
+                                        pendingDeleteId = null
+                                        onSelectRestore(snap)
+                                    },
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.Restore,
                                         contentDescription = null,
-                                        tint = OxygenTheme.colors.signatureRed,
-                                        modifier = Modifier.size(14.dp),
+                                        tint = semanticRed,
+                                        modifier = Modifier.size(15.dp),
                                     )
                                     Text(
                                         text = "Restore",
                                         style = OxygenTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                        color = OxygenTheme.colors.signatureRed,
+                                        color = semanticRed,
+                                        maxLines = 1,
                                     )
                                 }
                             }
@@ -1170,11 +1467,14 @@ private fun SnapshotManagerSheet(
 @Composable
 private fun RestoreSnapshotRefractiveDialog(
     snapshot: SnapshotEntity,
+    errorMessage: String?,
     onConfirmRestore: (passphrase: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    var passphrase by remember { mutableStateOf("") }
+    var passphrase by remember(snapshot.snapshotId) { mutableStateOf("") }
+    var showPassphrase by remember { mutableStateOf(false) }
     val readyToUnlock = !snapshot.encrypted || passphrase.isNotEmpty()
+    val semanticRed = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark)
 
     Dialog(
         onDismissRequest = onDismiss,
@@ -1183,6 +1483,8 @@ private fun RestoreSnapshotRefractiveDialog(
         OxygenGlassSurface(
             modifier = Modifier
                 .fillMaxWidth()
+                .widthIn(max = 420.dp)
+                .imePadding()
                 .padding(horizontal = 24.dp),
             shape = OxygenShapes.bentoShape,
             blurRadius = 32.dp,
@@ -1191,7 +1493,9 @@ private fun RestoreSnapshotRefractiveDialog(
             contentPadding = PaddingValues(24.dp),
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState()),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
                 Text(
@@ -1215,14 +1519,45 @@ private fun RestoreSnapshotRefractiveDialog(
                         onValueChange = { passphrase = it },
                         label = { Text("Argon2id Passphrase") },
                         singleLine = true,
-                        visualTransformation = PasswordVisualTransformation(),
+                        isError = !errorMessage.isNullOrBlank(),
+                        visualTransformation = if (showPassphrase) {
+                            VisualTransformation.None
+                        } else {
+                            PasswordVisualTransformation()
+                        },
+                        trailingIcon = {
+                            IconButton(onClick = { showPassphrase = !showPassphrase }) {
+                                Icon(
+                                    imageVector = if (showPassphrase) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                    contentDescription = if (showPassphrase) "Hide passphrase" else "Show passphrase",
+                                    tint = OxygenTheme.colors.textSecondary,
+                                )
+                            }
+                        },
                         modifier = Modifier.fillMaxWidth(),
                         shape = RoundedCornerShape(16.dp),
                         colors = oxygenTextFieldColors(),
                     )
                 }
 
-                Spacer(modifier = Modifier.height(12.dp))
+                if (!errorMessage.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(10.dp))
+                    Surface(
+                        color = OxygenTheme.colors.signatureRed.copy(alpha = 0.14f),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text(
+                            text = errorMessage,
+                            style = OxygenTheme.typography.labelSmall,
+                            color = semanticRed,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(14.dp))
 
                 RefractiveRingUnlock(
                     onUnlocked = { onConfirmRestore(passphrase) },
@@ -1234,15 +1569,18 @@ private fun RestoreSnapshotRefractiveDialog(
                     enabled = readyToUnlock,
                     holdDurationMs = 820,
                     accentColor = OxygenTheme.colors.signatureRed,
-                    sensorSize = 82.dp,
+                    sensorSize = 84.dp,
                 )
 
                 Spacer(modifier = Modifier.height(8.dp))
-                TextButton(onClick = onDismiss) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) {
                     Text(
                         text = "Cancel",
                         style = OxygenTheme.typography.labelMedium,
-                        color = OxygenTheme.colors.textTertiary,
+                        color = OxygenTheme.colors.textSecondary,
                     )
                 }
             }
@@ -1258,20 +1596,24 @@ internal fun SelectablePill(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val interaction = remember { MutableInteractionSource() }
+    val textAccent = oxygenSemanticText(accent, OxygenTheme.colors.isDark)
     Surface(
         modifier = modifier
+            .heightIn(min = 42.dp)
+            .oxygenPressScale(interaction, pressedScale = 0.94f)
             .clip(CircleShape)
             .border(
                 width = 1.dp,
                 color = if (selected) accent else OxygenTheme.colors.hairlineDivider,
                 shape = CircleShape,
             )
-            .clickable(onClick = onClick),
+            .clickable(interactionSource = interaction, indication = null, onClick = onClick),
         color = if (selected) accent.copy(alpha = 0.16f) else OxygenTheme.colors.secondaryContainer,
         shape = CircleShape,
     ) {
         Box(
-            modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -1279,7 +1621,7 @@ internal fun SelectablePill(
                 style = OxygenTheme.typography.labelMedium.copy(
                     fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
                 ),
-                color = if (selected) accent else OxygenTheme.colors.textSecondary,
+                color = if (selected) textAccent else OxygenTheme.colors.textSecondary,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -1298,7 +1640,14 @@ internal fun oxygenTextFieldColors() = OutlinedTextFieldDefaults.colors(
     cursorColor = OxygenTheme.colors.signatureRed,
 )
 
-private fun formatNowClock(): String {
-    val sdf = SimpleDateFormat("HH:mm", Locale.US)
-    return sdf.format(Date())
+private val clockFormat24 = ThreadLocal.withInitial {
+    SimpleDateFormat("HH:mm", Locale.US)
+}
+private val clockFormat12 = ThreadLocal.withInitial {
+    SimpleDateFormat("h:mm", Locale.US)
+}
+
+private fun formatNowClock(is24Hour: Boolean): String {
+    val formatter = if (is24Hour) clockFormat24.get() else clockFormat12.get()
+    return formatter?.format(Date()).orEmpty()
 }

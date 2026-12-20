@@ -39,9 +39,11 @@ class MainActivity : ComponentActivity() {
             )
             val uiState by viewModel.uiState.collectAsStateWithLifecycle()
 
-            // Dynamically switch system bar icon luminance when toggling OLED Dark <-> Ceramic Light.
-            DisposableEffect(uiState.darkTheme) {
-                if (uiState.darkTheme) {
+            // Dynamically switch system bar icon luminance when toggling OLED Dark <-> Ceramic Light
+            // AND always use light system bar icons while the pure-black VM Viewport is active.
+            val useDarkSystemBars = uiState.darkTheme || uiState.activeTab == com.concorde.os.host.ui.HostTab.VIEWPORT
+            DisposableEffect(useDarkSystemBars) {
+                if (useDarkSystemBars) {
                     enableEdgeToEdge(
                         statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
                         navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),

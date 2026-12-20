@@ -1,6 +1,8 @@
 package com.concorde.os.host.domain
 
 import android.content.Context
+import android.net.LocalSocket
+import android.net.LocalSocketAddress
 import android.view.Surface
 import com.concorde.os.engine.ConcordeNativeBridge
 import com.concorde.os.host.data.EncryptedSnapshotEngine
@@ -30,11 +32,14 @@ import com.concorde.os.protocol.HardwareSpoofProfile
 import com.concorde.os.protocol.RomReleaseEntry
 import com.concorde.os.protocol.RootVerdict
 import com.concorde.os.protocol.TrinityMode
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -42,15 +47,22 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.floatOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 
@@ -93,20 +105,64 @@ class ConcordeVmRepository(
 
     private val pendingRootPrompts = ConcurrentHashMap<String, String>() // alertId -> vmId
     private val bootTimestampsMs = ConcurrentHashMap<String, Long>()
+    private val vmMutexes = ConcurrentHashMap<String, Mutex>()
+    private val defaultInstanceMutex = Mutex()
+    private val reconcileMutex = Mutex()
+    private val telemetryLock = Any()
+
+    @Volatile
+    private var reconciled = false
+
+    @Volatile
+    private var activeOtaJob: Job? = null
+
+    @Volatile
+    private var activeOtaRelease: RomReleaseEntry? = null
+
     private var telemetryJob: Job? = null
 
-    suspend fun ensureDefaultInstance(): VmInstanceEntity = withContext(Dispatchers.IO) {
-        val existing = vmDao.getAll().firstOrNull()
-        if (existing != null) {
-            return@withContext existing
+    init {
+        scope.launch {
+            runCatching { ensureReconciled() }
         }
-        createInstance(
-            name = "ConcordeOS 16 · Primary",
-            trinityMode = TrinityMode.PERFORMANCE,
-            ramMb = 6144,
-            fpsCap = 120,
-            preset = HardwareSpoofPresets.ONEPLUS_15,
-        )
+    }
+
+    private fun vmMutex(vmId: String): Mutex = vmMutexes.computeIfAbsent(vmId) { Mutex() }
+
+    private suspend fun ensureReconciled() {
+        if (reconciled) return
+        reconcileMutex.withLock {
+            if (!reconciled) {
+                vmDao.reconcileStaleActiveStates(
+                    bootingState = STATE_BOOTING,
+                    runningState = STATE_RUNNING,
+                    stoppedState = STATE_STOPPED,
+                )
+                reconciled = true
+            }
+        }
+    }
+
+    suspend fun hasActiveInstances(): Boolean = withContext(Dispatchers.IO) {
+        ensureReconciled()
+        vmDao.getAll().any { it.state == STATE_RUNNING || it.state == STATE_BOOTING }
+    }
+
+    suspend fun ensureDefaultInstance(): VmInstanceEntity = withContext(Dispatchers.IO) {
+        ensureReconciled()
+        defaultInstanceMutex.withLock {
+            val existing = vmDao.getAll().firstOrNull()
+            if (existing != null) {
+                return@withLock existing
+            }
+            createInstance(
+                name = "ConcordeOS 16 · Primary",
+                trinityMode = TrinityMode.PERFORMANCE,
+                ramMb = 6144,
+                fpsCap = 120,
+                preset = HardwareSpoofPresets.ONEPLUS_15,
+            )
+        }
     }
 
     suspend fun createInstance(
@@ -142,117 +198,192 @@ class ConcordeVmRepository(
         vmDao.update(entity)
     }
 
-    suspend fun applySpoofProfile(vmId: String, profile: HardwareSpoofProfile) = withContext(Dispatchers.IO) {
-        val existing = vmDao.getById(vmId) ?: return@withContext
-        val updated = existing.copy(spoofProfileJson = identitySpoofer.serializeProfile(profile))
-        vmDao.update(updated)
-        identitySpoofer.applyProfile(vmId, vmDir(vmId), rootfsDir(vmId), profile)
+    suspend fun updateDisplayConfig(
+        vmId: String,
+        width: Int,
+        height: Int,
+        dpi: Int,
+        fpsCap: Int,
+    ) = withContext(Dispatchers.IO) {
+        vmDao.updateDisplayConfig(
+            vmId = vmId,
+            resolutionWidth = width.coerceAtLeast(320),
+            resolutionHeight = height.coerceAtLeast(480),
+            dpi = dpi.coerceIn(120, 640),
+            fpsCap = fpsCap.coerceIn(30, 165),
+        )
     }
 
-    suspend fun bootInstance(vmId: String) = withContext(Dispatchers.IO) {
-        val vm = vmDao.getById(vmId) ?: return@withContext
-        vmDao.updateState(vmId, STATE_BOOTING)
-        fluidCloud.upsert(
-            FluidCloudEvent(
-                alertId = vmStatusAlertId(vmId),
-                category = FluidAlertCategory.VM_STATUS,
-                title = vm.name,
-                subtitle = "Initializing container runtime…",
-                accentHex = "#EB0028",
-                progress = 0.25f,
-                active = true,
-            ),
-        )
+    suspend fun updateAllocatedRam(vmId: String, ramMb: Int) = withContext(Dispatchers.IO) {
+        vmDao.updateRam(vmId = vmId, allocatedRamMb = ramMb.coerceIn(1024, 32768))
+    }
 
-        val vmRoot = ensureVmDirectories(vmId)
-        val rootfs = rootfsDir(vmId)
-        val socketDir = File(vmRoot, "run").apply { mkdirs() }
-        val nativeLibDir = context.applicationInfo?.nativeLibraryDir.orEmpty()
+    suspend fun updateTrinityMode(vmId: String, mode: TrinityMode) = withContext(Dispatchers.IO) {
+        vmDao.updateTrinityMode(vmId = vmId, trinityMode = mode.name)
+    }
 
-        val initCode = ConcordeNativeBridge.initContainer(
-            vmId = vmId,
-            rootfsDir = rootfs.absolutePath,
-            nativeLibDir = nativeLibDir,
-            socketDir = socketDir.absolutePath,
-            ramLimitMb = vm.allocatedRamMb,
-        )
+    suspend fun applySpoofProfile(vmId: String, profile: HardwareSpoofProfile) = withContext(Dispatchers.IO) {
+        val existing = vmDao.getById(vmId) ?: return@withContext
+        val serialized = identitySpoofer.serializeProfile(profile)
+        vmDao.updateSpoofProfile(vmId, serialized)
+        identitySpoofer.applyProfile(vmId, vmDir(vmId), effectiveRootfsDir(existing), profile)
+    }
 
-        if (initCode != ConcordeNativeBridge.STATUS_OK &&
-            initCode != ConcordeNativeBridge.STATUS_ALREADY_RUNNING
-        ) {
-            vmDao.updateState(vmId, STATE_ERROR)
-            fluidCloud.upsert(
-                FluidCloudEvent(
-                    alertId = vmStatusAlertId(vmId),
-                    category = FluidAlertCategory.VM_STATUS,
-                    title = vm.name,
-                    subtitle = "Init failed (code $initCode)",
-                    accentHex = "#EB0028",
-                    active = true,
-                ),
-            )
-            return@withContext
+    suspend fun bootInstance(vmId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        ensureReconciled()
+        vmMutex(vmId).withLock {
+            val vm = vmDao.getById(vmId)
+                ?: return@withLock Result.failure(IllegalArgumentException("VM not found: $vmId"))
+
+            try {
+                vmDao.updateState(vmId, STATE_BOOTING)
+                fluidCloud.upsert(
+                    FluidCloudEvent(
+                        alertId = vmStatusAlertId(vmId),
+                        category = FluidAlertCategory.VM_STATUS,
+                        title = vm.name,
+                        subtitle = "Initializing container runtime…",
+                        accentHex = "#EB0028",
+                        progress = 0.25f,
+                        active = true,
+                    ),
+                )
+
+                val vmRoot = ensureVmDirectories(vmId)
+                val rootfs = effectiveRootfsDir(vm).apply { mkdirs() }
+                val socketDir = File(vmRoot, "run").apply { mkdirs() }
+                val nativeLibDir = context.applicationInfo?.nativeLibraryDir.orEmpty()
+
+                val initCode = ConcordeNativeBridge.initContainer(
+                    vmId = vmId,
+                    rootfsDir = rootfs.absolutePath,
+                    nativeLibDir = nativeLibDir,
+                    socketDir = socketDir.absolutePath,
+                    ramLimitMb = vm.allocatedRamMb,
+                )
+
+                if (initCode != ConcordeNativeBridge.STATUS_OK &&
+                    initCode != ConcordeNativeBridge.STATUS_ALREADY_RUNNING
+                ) {
+                    val errorMsg = if (initCode == ConcordeNativeBridge.STATUS_ROOTFS_INVALID) {
+                        "No valid ROM rootfs found. Download or sideload a ConcordeOS ROM in ROM Hub first."
+                    } else {
+                        "Container initialization failed (code $initCode)"
+                    }
+                    vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_ERROR, vm.uptimeSeconds, 0L)
+                    fluidCloud.upsert(
+                        FluidCloudEvent(
+                            alertId = vmStatusAlertId(vmId),
+                            category = FluidAlertCategory.VM_STATUS,
+                            title = vm.name,
+                            subtitle = errorMsg,
+                            accentHex = "#EB0028",
+                            active = true,
+                        ),
+                    )
+                    return@withLock Result.failure(IllegalStateException(errorMsg))
+                }
+
+                val profile = identitySpoofer.parseProfile(vm.spoofProfileJson)
+                identitySpoofer.applyProfile(vmId, vmRoot, rootfs, profile)
+
+                val envVars = arrayOf(
+                    "CONCORDE_VM_ID=$vmId",
+                    "CONCORDE_TRINITY_MODE=${vm.trinityMode}",
+                    "CONCORDE_ROOT_ENABLED=${if (vm.rootEnabled) "1" else "0"}",
+                    "CONCORDE_STEALTH_UNMOUNT=${if (vm.stealthUnmount) "1" else "0"}",
+                    "CONCORDE_FPS_CAP=${vm.fpsCap}",
+                )
+                val startCode = ConcordeNativeBridge.startGuest(vmId, "/init.concorde.rc", envVars)
+                if (startCode != ConcordeNativeBridge.STATUS_OK &&
+                    startCode != ConcordeNativeBridge.STATUS_ALREADY_RUNNING
+                ) {
+                    val errorMsg = "Guest start failed (code $startCode)"
+                    vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_ERROR, vm.uptimeSeconds, 0L)
+                    fluidCloud.upsert(
+                        FluidCloudEvent(
+                            alertId = vmStatusAlertId(vmId),
+                            category = FluidAlertCategory.VM_STATUS,
+                            title = vm.name,
+                            subtitle = errorMsg,
+                            accentHex = "#EB0028",
+                            active = true,
+                        ),
+                    )
+                    return@withLock Result.failure(IllegalStateException(errorMsg))
+                }
+
+                val nowMs = System.currentTimeMillis()
+                bootTimestampsMs[vmId] = nowMs
+                vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_RUNNING, vm.uptimeSeconds, nowMs)
+
+                fluidCloud.upsert(
+                    FluidCloudEvent(
+                        alertId = vmStatusAlertId(vmId),
+                        category = FluidAlertCategory.VM_STATUS,
+                        title = vm.name,
+                        subtitle = "Active · ${vm.trinityMode} · ${vm.fpsCap} Hz",
+                        accentHex = "#00C853",
+                        active = true,
+                        actions = listOf("STOP"),
+                    ),
+                )
+
+                runCatching {
+                    ConcordeVmService.start(context, vmId, vm.name, vm.trinityMode)
+                }
+                startTelemetryLoopIfNeeded()
+                Result.success(Unit)
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (oom: OutOfMemoryError) {
+                throw oom
+            } catch (e: Exception) {
+                vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_ERROR, vm.uptimeSeconds, 0L)
+                fluidCloud.upsert(
+                    FluidCloudEvent(
+                        alertId = vmStatusAlertId(vmId),
+                        category = FluidAlertCategory.VM_STATUS,
+                        title = vm.name,
+                        subtitle = e.message ?: "Boot failed",
+                        accentHex = "#EB0028",
+                        active = true,
+                    ),
+                )
+                Result.failure(e)
+            }
         }
-
-        val profile = identitySpoofer.parseProfile(vm.spoofProfileJson)
-        identitySpoofer.applyProfile(vmId, vmRoot, rootfs, profile)
-
-        val envVars = arrayOf(
-            "CONCORDE_VM_ID=$vmId",
-            "CONCORDE_TRINITY_MODE=${vm.trinityMode}",
-            "CONCORDE_ROOT_ENABLED=${if (vm.rootEnabled) "1" else "0"}",
-            "CONCORDE_STEALTH_UNMOUNT=${if (vm.stealthUnmount) "1" else "0"}",
-            "CONCORDE_FPS_CAP=${vm.fpsCap}",
-        )
-        val startCode = ConcordeNativeBridge.startGuest(vmId, "/init.concorde.rc", envVars)
-        if (startCode != ConcordeNativeBridge.STATUS_OK &&
-            startCode != ConcordeNativeBridge.STATUS_ALREADY_RUNNING
-        ) {
-            vmDao.updateState(vmId, STATE_ERROR)
-            return@withContext
-        }
-
-        bootTimestampsMs[vmId] = System.currentTimeMillis()
-        vmDao.updateState(vmId, STATE_RUNNING)
-
-        fluidCloud.upsert(
-            FluidCloudEvent(
-                alertId = vmStatusAlertId(vmId),
-                category = FluidAlertCategory.VM_STATUS,
-                title = vm.name,
-                subtitle = "Active · ${vm.trinityMode} · ${vm.fpsCap} Hz",
-                accentHex = "#00C853",
-                active = true,
-                actions = listOf("STOP"),
-            ),
-        )
-
-        runCatching {
-            ConcordeVmService.start(context, vmId, vm.name, vm.trinityMode)
-        }
-        startTelemetryLoopIfNeeded()
     }
 
     suspend fun stopInstance(vmId: String, force: Boolean = false) = withContext(Dispatchers.IO) {
+        ensureReconciled()
+        vmMutex(vmId).withLock {
+            stopInstanceLocked(vmId, force)
+        }
+    }
+
+    private suspend fun stopInstanceLocked(vmId: String, force: Boolean) {
         val vm = vmDao.getById(vmId)
         ConcordeNativeBridge.stopGuest(vmId, force)
 
-        val startMs = bootTimestampsMs.remove(vmId)
+        val startMs = bootTimestampsMs.remove(vmId) ?: vm?.bootTimestampMs?.takeIf { it > 0L }
         val addedSeconds = if (startMs != null) {
             ((System.currentTimeMillis() - startMs) / 1000L).coerceAtLeast(0L)
         } else {
             0L
         }
         val totalUptime = (vm?.uptimeSeconds ?: 0L) + addedSeconds
-        vmDao.updateStateAndUptime(vmId, STATE_STOPPED, totalUptime)
+        vmDao.updateStateUptimeAndBootTimestamp(vmId, STATE_STOPPED, totalUptime, 0L)
 
         fluidCloud.dismiss(vmStatusAlertId(vmId))
         _liveTelemetry.update { current -> current - vmId }
 
         val anyStillRunning = vmDao.getAll().any { it.state == STATE_RUNNING }
         if (!anyStillRunning) {
-            telemetryJob?.cancel()
-            telemetryJob = null
+            synchronized(telemetryLock) {
+                telemetryJob?.cancel()
+                telemetryJob = null
+            }
             runCatching { ConcordeVmService.stop(context) }
         }
     }
@@ -263,17 +394,22 @@ class ConcordeVmRepository(
         stealthUnmount: Boolean = false,
     ) = withContext(Dispatchers.IO) {
         val vm = vmDao.getById(vmId) ?: return@withContext
-        val updated = vm.copy(
-            rootEnabled = enabled,
-            stealthUnmount = stealthUnmount,
-        )
-        vmDao.update(updated)
+        vmDao.updateRootConfig(vmId, enabled, stealthUnmount)
 
-        val rootConf = File(ensureVmDirectories(vmId), "overlays/root.conf")
-        rootConf.parentFile?.mkdirs()
-        rootConf.writeText(
+        val vmRoot = ensureVmDirectories(vmId)
+        val rootConf = File(vmRoot, "overlays/root.conf")
+        writeTextAtomically(
+            rootConf,
             "root_enabled=$enabled\nstealth_unmount=$stealthUnmount\n",
         )
+
+        val socketDir = File(vmRoot, "run").apply { mkdirs() }
+        val stealthMarker = File(socketDir, "concorde_sud.sock.stealth")
+        if (stealthUnmount) {
+            writeTextAtomically(stealthMarker, "stealth=1\n")
+        } else if (stealthMarker.exists()) {
+            stealthMarker.delete()
+        }
 
         val policyMsg = RootGrantDecision(
             requestId = "policy-$vmId",
@@ -282,6 +418,11 @@ class ConcordeVmRepository(
             stealthUnmount = stealthUnmount,
         )
         dispatchControlMessage(vmId, policyMsg)
+
+        val rpcId = "stealth-${UUID.randomUUID().toString().take(8)}"
+        val stealthRpc = """{"jsonrpc":"2.0","id":"$rpcId","method":"root.stealth_unmount","params":{"stealth":$stealthUnmount,"rootEnabled":$enabled}}"""
+        ConcordeNativeBridge.sendControlMessage(vmId, stealthRpc)
+        sendRawJsonRpcToSudSocketIfPresent(File(socketDir, "concorde_sud.sock"), stealthRpc)
     }
 
     suspend fun triggerSimulatedRootPrompt(
@@ -319,8 +460,11 @@ class ConcordeVmRepository(
 
     suspend fun respondToRootPrompt(alertId: String, verdict: RootVerdict) = withContext(Dispatchers.IO) {
         val vmId = pendingRootPrompts.remove(alertId)
-            ?: vmDao.getAll().firstOrNull()?.id
-            ?: return@withContext
+        if (vmId == null) {
+            // Never redirect stale/unknown alerts to an arbitrary VM.
+            fluidCloud.dismiss(alertId)
+            return@withContext
+        }
         val vm = vmDao.getById(vmId)
         dispatchControlMessage(
             vmId = vmId,
@@ -339,70 +483,106 @@ class ConcordeVmRepository(
         label: String,
         passphrase: CharArray? = null,
     ): SnapshotEntity = withContext(Dispatchers.IO) {
-        val vm = vmDao.getById(vmId) ?: throw IllegalArgumentException("VM not found: $vmId")
-        val snapshotId = "snap-${UUID.randomUUID().toString().take(8)}"
-        val encrypted = passphrase != null && passphrase.isNotEmpty()
-        val ext = if (encrypted) "tar.zst.enc" else "tar.zst"
-        val archiveFile = File(snapshotsDir(vmId), "$snapshotId.$ext")
+        ensureReconciled()
+        vmMutex(vmId).withLock {
+            val vm = vmDao.getById(vmId) ?: throw IllegalArgumentException("VM not found: $vmId")
+            if (vm.state == STATE_RUNNING || vm.state == STATE_BOOTING) {
+                stopInstanceLocked(vm.id, force = false)
+            }
 
-        fluidCloud.upsert(
-            FluidCloudEvent(
-                alertId = "snap-op-$vmId",
-                category = FluidAlertCategory.VM_STATUS,
-                title = "Creating Snapshot",
-                subtitle = label.ifBlank { snapshotId },
-                accentHex = "#EB0028",
-                progress = 0.4f,
-                active = true,
-            ),
-        )
+            val snapshotId = "snap-${UUID.randomUUID().toString().take(8)}"
+            val encrypted = passphrase != null && passphrase.isNotEmpty()
+            val ext = if (encrypted) "tar.zst.enc" else "tar.zst"
+            val archiveFile = File(snapshotsDir(vmId), "$snapshotId.$ext")
 
-        val rootfs = rootfsDir(vmId).apply { mkdirs() }
-        val artifact = try {
-            snapshotEngine.createSnapshot(
-                sourceRootfsDir = rootfs,
-                destinationArchive = archiveFile,
-                passphrase = passphrase,
+            fluidCloud.upsert(
+                FluidCloudEvent(
+                    alertId = "snap-op-$vmId",
+                    category = FluidAlertCategory.VM_STATUS,
+                    title = "Creating Snapshot",
+                    subtitle = label.ifBlank { snapshotId },
+                    accentHex = "#EB0028",
+                    progress = 0.4f,
+                    active = true,
+                ),
             )
-        } finally {
-            fluidCloud.dismiss("snap-op-$vmId")
-        }
 
-        val entity = SnapshotEntity(
-            snapshotId = snapshotId,
-            vmId = vm.id,
-            label = label.trim().ifBlank { "Snapshot $snapshotId" },
-            archivePath = artifact.archiveFile.absolutePath,
-            sizeBytes = artifact.sizeBytes,
-            sha256 = artifact.sha256,
-            encrypted = artifact.encrypted,
-        )
-        snapshotDao.upsert(entity)
-        entity
+            val rootfs = effectiveRootfsDir(vm).apply { mkdirs() }
+            val artifact = try {
+                snapshotEngine.createSnapshot(
+                    sourceRootfsDir = rootfs,
+                    destinationArchive = archiveFile,
+                    passphrase = passphrase,
+                )
+            } finally {
+                fluidCloud.dismiss("snap-op-$vmId")
+            }
+
+            val entity = SnapshotEntity(
+                snapshotId = snapshotId,
+                vmId = vm.id,
+                label = label.trim().ifBlank { "Snapshot $snapshotId" },
+                archivePath = artifact.archiveFile.absolutePath,
+                sizeBytes = artifact.sizeBytes,
+                sha256 = artifact.sha256,
+                encrypted = artifact.encrypted,
+            )
+            snapshotDao.upsert(entity)
+            entity
+        }
     }
 
     suspend fun restoreSnapshot(
         snapshotId: String,
         passphrase: CharArray? = null,
     ) = withContext(Dispatchers.IO) {
+        ensureReconciled()
         val snapshot = snapshotDao.getById(snapshotId)
             ?: throw IllegalArgumentException("Snapshot not found: $snapshotId")
-        val vm = vmDao.getById(snapshot.vmId)
-            ?: throw IllegalArgumentException("VM not found for snapshot: ${snapshot.vmId}")
+        vmMutex(snapshot.vmId).withLock {
+            val vm = vmDao.getById(snapshot.vmId)
+                ?: throw IllegalArgumentException("VM not found for snapshot: ${snapshot.vmId}")
 
-        if (vm.state == STATE_RUNNING) {
-            stopInstance(vm.id, force = false)
+            if (vm.state == STATE_RUNNING || vm.state == STATE_BOOTING) {
+                stopInstanceLocked(vm.id, force = false)
+            }
+
+            val targetRootfs = rootfsDir(vm.id)
+            snapshotEngine.restoreSnapshot(
+                snapshotArchive = File(snapshot.archivePath),
+                targetRootfsDir = targetRootfs,
+                passphrase = passphrase,
+                expectedSha256 = snapshot.sha256,
+            )
+            vmDao.updateRomInfo(vm.id, vm.romVersion, targetRootfs.absolutePath)
+
+            val profile = identitySpoofer.parseProfile(vm.spoofProfileJson)
+            identitySpoofer.applyProfile(vm.id, vmDir(vm.id), targetRootfs, profile)
         }
+    }
 
-        snapshotEngine.restoreSnapshot(
-            snapshotArchive = File(snapshot.archivePath),
-            targetRootfsDir = rootfsDir(vm.id),
-            passphrase = passphrase,
-            expectedSha256 = snapshot.sha256,
-        )
+    suspend fun deleteSnapshot(snapshotId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        try {
+            val snapshot = snapshotDao.getById(snapshotId)
+                ?: return@withContext Result.failure(IllegalArgumentException("Snapshot not found: $snapshotId"))
+            val archive = File(snapshot.archivePath)
+            if (archive.exists()) {
+                archive.delete()
+            }
+            snapshotDao.deleteById(snapshotId)
+            Result.success(Unit)
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (oom: OutOfMemoryError) {
+            throw oom
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
 
-        val profile = identitySpoofer.parseProfile(vm.spoofProfileJson)
-        identitySpoofer.applyProfile(vm.id, vmDir(vm.id), rootfsDir(vm.id), profile)
+    fun cancelActiveOta() {
+        val job = activeOtaJob
+        job?.cancel()
     }
 
     suspend fun refreshOtaManifest(
@@ -411,17 +591,37 @@ class ConcordeVmRepository(
         _otaState.value = OtaDownloadState.CheckingManifest(manifestUrl)
         try {
             val manifest = otaDownloader.fetchManifest(manifestUrl)
-            _otaState.value = OtaDownloadState.ManifestReady(manifest)
-        } catch (t: Throwable) {
-            _otaState.value = OtaDownloadState.Error(t.message ?: "Failed to check OTA manifest")
+            _otaState.value = OtaDownloadState.ManifestReady(
+                manifest = manifest,
+                isFallbackCatalog = manifest.isFallbackCatalog,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (oom: OutOfMemoryError) {
+            throw oom
+        } catch (e: Exception) {
+            _otaState.value = OtaDownloadState.Error(e.message ?: "Failed to check OTA manifest")
         }
     }
 
-    suspend fun startOtaDownloadAndInstall(release: RomReleaseEntry) = withContext(Dispatchers.IO) {
-        val alertId = "ota-${release.version}"
-        val archiveName = release.artifactName.ifBlank { "concorde-os-${release.version}-arm64.tar.zst" }
+    suspend fun startOtaDownloadAndInstall(
+        release: RomReleaseEntry,
+        targetVmId: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val safeVersion = sanitizeSegment(release.version, "rom")
+        val alertId = "ota-$safeVersion"
+        val archiveName = sanitizeSegment(
+            release.artifactName.ifBlank { "concorde-os-$safeVersion-arm64.tar.zst" },
+            "concorde-os-$safeVersion-arm64.tar.zst",
+        )
         val archiveFile = File(otaDir(), archiveName)
-        val installRootfs = File(romsDir(), "${release.version}/rootfs")
+        val etagFile = File(otaDir(), "$archiveName.etag")
+        val versionDir = File(romsDir(), safeVersion).apply { mkdirs() }
+        val installRootfs = File(versionDir, "rootfs")
+        val tempExtractDir = File(versionDir, ".extract-${UUID.randomUUID()}")
+
+        activeOtaJob = currentCoroutineContext()[Job]
+        activeOtaRelease = release
 
         try {
             fluidCloud.upsert(
@@ -461,6 +661,7 @@ class ConcordeVmRepository(
                 },
             )
 
+            currentCoroutineContext().ensureActive()
             _otaState.value = OtaDownloadState.VerifyingAndExtracting(
                 version = release.version,
                 stage = "Verifying SHA-256 & extracting rootfs",
@@ -468,7 +669,7 @@ class ConcordeVmRepository(
             )
             archiveExtractor.extract(
                 archiveFile = archiveFile,
-                destinationDir = installRootfs,
+                destinationDir = tempExtractDir,
                 onProgress = { _, entries ->
                     val approx = (0.2f + (entries.coerceAtMost(400) / 500f)).coerceIn(0.2f, 0.98f)
                     _otaState.value = OtaDownloadState.VerifyingAndExtracting(
@@ -479,30 +680,54 @@ class ConcordeVmRepository(
                 },
             )
 
+            swapDirectoryAtomically(tempExtractDir, installRootfs)
+            archiveFile.delete()
+            etagFile.delete()
+            linkInstalledRomToVm(targetVmId, release.version, installRootfs)
+
             _otaState.value = OtaDownloadState.Installed(
                 version = release.version,
                 rootfsPath = installRootfs.absolutePath,
                 sha256 = sha256,
             )
             fluidCloud.dismiss(alertId)
-        } catch (t: Throwable) {
+        } catch (ce: CancellationException) {
             fluidCloud.dismiss(alertId)
-            _otaState.value = OtaDownloadState.Error(t.message ?: "OTA install failed")
+            if (tempExtractDir.exists()) tempExtractDir.deleteRecursively()
+            _otaState.value = OtaDownloadState.Error("OTA download cancelled", retryRelease = release)
+            throw ce
+        } catch (oom: OutOfMemoryError) {
+            fluidCloud.dismiss(alertId)
+            if (tempExtractDir.exists()) tempExtractDir.deleteRecursively()
+            _otaState.value = OtaDownloadState.Error("Out of memory during OTA install", retryRelease = release)
+            throw oom
+        } catch (e: Exception) {
+            fluidCloud.dismiss(alertId)
+            if (tempExtractDir.exists()) tempExtractDir.deleteRecursively()
+            _otaState.value = OtaDownloadState.Error(
+                reason = e.message ?: "OTA install failed",
+                retryRelease = release,
+            )
+        } finally {
+            activeOtaJob = null
+            activeOtaRelease = null
         }
     }
 
     suspend fun sideloadLocalArchive(
         displayName: String,
         inputStreamProvider: () -> InputStream,
+        targetVmId: String? = null,
     ) = withContext(Dispatchers.IO) {
-        val safeBase = displayName
-            .substringAfterLast('/')
-            .substringAfterLast('\\')
-            .replace(Regex("[^A-Za-z0-9._-]"), "_")
-            .ifBlank { "sideload.tar.zst" }
+        val safeBase = sanitizeSegment(displayName, "sideload.tar.zst")
         val versionTag = "sideload-${System.currentTimeMillis()}"
         val tempArchive = File(otaDir(), "$versionTag-$safeBase")
-        val targetRootfs = File(romsDir(), "$versionTag/rootfs")
+        val versionDir = File(romsDir(), versionTag).apply { mkdirs() }
+        val targetRootfs = File(versionDir, "rootfs")
+        val tempExtractDir = File(versionDir, ".extract-${UUID.randomUUID()}")
+
+        activeOtaJob = currentCoroutineContext()[Job]
+        activeOtaRelease = null
 
         try {
             _otaState.value = OtaDownloadState.VerifyingAndExtracting(
@@ -512,25 +737,49 @@ class ConcordeVmRepository(
             )
             inputStreamProvider().use { input ->
                 FileOutputStream(tempArchive).use { output ->
-                    input.copyTo(output, bufferSize = 64 * 1024)
+                    val buffer = ByteArray(IO_BUFFER_SIZE)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        output.write(buffer, 0, read)
+                    }
                     output.fd.sync()
                 }
             }
             val sha256 = otaDownloader.computeSha256(tempArchive)
+            currentCoroutineContext().ensureActive()
             _otaState.value = OtaDownloadState.VerifyingAndExtracting(
                 version = versionTag,
                 stage = "Extracting verified rootfs",
                 progress = 0.45f,
             )
-            archiveExtractor.extract(tempArchive, targetRootfs)
+            archiveExtractor.extract(tempArchive, tempExtractDir)
+            swapDirectoryAtomically(tempExtractDir, targetRootfs)
+            tempArchive.delete()
+            linkInstalledRomToVm(targetVmId, versionTag, targetRootfs)
+
             _otaState.value = OtaDownloadState.Installed(
                 version = versionTag,
                 rootfsPath = targetRootfs.absolutePath,
                 sha256 = sha256,
             )
-        } catch (t: Throwable) {
+        } catch (ce: CancellationException) {
             tempArchive.delete()
-            _otaState.value = OtaDownloadState.Error(t.message ?: "Local sideload failed")
+            if (tempExtractDir.exists()) tempExtractDir.deleteRecursively()
+            _otaState.value = OtaDownloadState.Error("Local sideload cancelled")
+            throw ce
+        } catch (oom: OutOfMemoryError) {
+            tempArchive.delete()
+            if (tempExtractDir.exists()) tempExtractDir.deleteRecursively()
+            _otaState.value = OtaDownloadState.Error("Out of memory during local sideload")
+            throw oom
+        } catch (e: Exception) {
+            tempArchive.delete()
+            if (tempExtractDir.exists()) tempExtractDir.deleteRecursively()
+            _otaState.value = OtaDownloadState.Error(e.message ?: "Local sideload failed")
+        } finally {
+            activeOtaJob = null
         }
     }
 
@@ -546,11 +795,11 @@ class ConcordeVmRepository(
         )
     }
 
-    suspend fun dropFileToGuestShare(
+    suspend fun dropFileToGuestShareStream(
         vmId: String,
         fileName: String,
-        bytes: ByteArray,
-    ): FileDropTransfer = withContext(Dispatchers.IO) {
+        inputStreamProvider: () -> InputStream,
+    ): Result<FileDropTransfer> = withContext(Dispatchers.IO) {
         val safeName = fileName
             .substringAfterLast('/')
             .substringAfterLast('\\')
@@ -558,40 +807,78 @@ class ConcordeVmRepository(
             .trim()
             .ifBlank { "drop-${System.currentTimeMillis()}.bin" }
 
-        val shareDir = File(rootfsDir(vmId), "sdcard/ConcordeShare").apply { mkdirs() }
+        val vm = vmDao.getById(vmId)
+        val rootfs = if (vm != null) effectiveRootfsDir(vm) else rootfsDir(vmId)
+        val shareDir = File(rootfs, "sdcard/ConcordeShare").apply { mkdirs() }
         val destination = File(shareDir, safeName)
-        FileOutputStream(destination).use { fos ->
-            fos.write(bytes)
-            fos.fd.sync()
+        val tempFile = File(shareDir, ".$safeName.${UUID.randomUUID()}.tmp")
+
+        try {
+            val digest = MessageDigest.getInstance("SHA-256")
+            var totalBytes = 0L
+            inputStreamProvider().use { input ->
+                FileOutputStream(tempFile).use { fos ->
+                    val buffer = ByteArray(IO_BUFFER_SIZE)
+                    while (true) {
+                        currentCoroutineContext().ensureActive()
+                        val read = input.read(buffer)
+                        if (read < 0) break
+                        fos.write(buffer, 0, read)
+                        digest.update(buffer, 0, read)
+                        totalBytes += read
+                    }
+                    fos.fd.sync()
+                }
+            }
+            moveFileAtomically(tempFile, destination)
+            val sha256 = digest.digest().joinToString("") { "%02x".format(it) }
+
+            val transfer = FileDropTransfer(
+                transferId = "drop-${UUID.randomUUID().toString().take(8)}",
+                direction = BridgeDirection.HOST_TO_GUEST,
+                fileName = safeName,
+                guestTargetPath = "/sdcard/ConcordeShare/$safeName",
+                sizeBytes = totalBytes,
+                sha256 = sha256,
+                bytesTransferred = totalBytes,
+                completed = true,
+            )
+            dispatchControlMessage(vmId, transfer)
+
+            fluidCloud.upsert(
+                FluidCloudEvent(
+                    alertId = transfer.transferId,
+                    category = FluidAlertCategory.FILE_DROP,
+                    title = "File Dropped",
+                    subtitle = "$safeName ($totalBytes B) -> Guest Share",
+                    accentHex = "#00C853",
+                    progress = 1f,
+                    active = true,
+                    actions = listOf("DISMISS"),
+                ),
+            )
+            Result.success(transfer)
+        } catch (ce: CancellationException) {
+            tempFile.delete()
+            throw ce
+        } catch (oom: OutOfMemoryError) {
+            tempFile.delete()
+            throw oom
+        } catch (e: Exception) {
+            tempFile.delete()
+            Result.failure(e)
         }
-
-        val sha256 = otaDownloader.computeSha256(bytes)
-        val transfer = FileDropTransfer(
-            transferId = "drop-${UUID.randomUUID().toString().take(8)}",
-            direction = BridgeDirection.HOST_TO_GUEST,
-            fileName = safeName,
-            guestTargetPath = "/sdcard/ConcordeShare/$safeName",
-            sizeBytes = bytes.size.toLong(),
-            sha256 = sha256,
-            bytesTransferred = bytes.size.toLong(),
-            completed = true,
-        )
-        dispatchControlMessage(vmId, transfer)
-
-        fluidCloud.upsert(
-            FluidCloudEvent(
-                alertId = transfer.transferId,
-                category = FluidAlertCategory.FILE_DROP,
-                title = "File Dropped",
-                subtitle = "$safeName (${bytes.size} B) -> Guest Share",
-                accentHex = "#00C853",
-                progress = 1f,
-                active = true,
-                actions = listOf("DISMISS"),
-            ),
-        )
-        transfer
     }
+
+    suspend fun dropFileToGuestShare(
+        vmId: String,
+        fileName: String,
+        bytes: ByteArray,
+    ): FileDropTransfer = dropFileToGuestShareStream(
+        vmId = vmId,
+        fileName = fileName,
+        inputStreamProvider = { ByteArrayInputStream(bytes) },
+    ).getOrThrow()
 
     fun attachGuestSurface(vmId: String, surface: Surface, width: Int, height: Int, dpi: Int) {
         ConcordeNativeBridge.attachSurface(vmId, surface, width, height, dpi)
@@ -638,25 +925,77 @@ class ConcordeVmRepository(
     )
 
     private fun startTelemetryLoopIfNeeded() {
-        if (telemetryJob?.isActive == true) return
-        telemetryJob = scope.launch {
-            while (isActive) {
-                val runningVms = vmDao.getAll().filter { it.state == STATE_RUNNING }
-                if (runningVms.isEmpty()) {
-                    break
+        synchronized(telemetryLock) {
+            if (telemetryJob?.isActive == true) return
+            telemetryJob = scope.launch {
+                try {
+                    while (isActive) {
+                        val runningVms = vmDao.getAll().filter { it.state == STATE_RUNNING }
+                        if (runningVms.isEmpty()) {
+                            break
+                        }
+                        val updatedMap = HashMap<String, TrinityTelemetryEvent>(runningVms.size)
+                        for (vm in runningVms) {
+                            val mode = runCatching { TrinityMode.valueOf(vm.trinityMode) }
+                                .getOrDefault(TrinityMode.PERFORMANCE)
+                            val raw = ConcordeNativeBridge.getTrinityMetricsJson(vm.id)
+                            val nativeState = extractNativeState(raw)
+                            when (nativeState) {
+                                "CRASHED", "ERROR" -> {
+                                    handleNativeExit(vm, STATE_ERROR, "Guest container crashed ($nativeState)")
+                                    continue
+                                }
+                                "STOPPED", "UNINITIALIZED" -> {
+                                    handleNativeExit(vm, STATE_STOPPED, null)
+                                    continue
+                                }
+                            }
+                            updatedMap[vm.id] = parseTelemetryJson(vm, mode, raw)
+                        }
+                        _liveTelemetry.value = updatedMap
+                        if (updatedMap.isEmpty()) {
+                            runCatching { ConcordeVmService.stop(context) }
+                            break
+                        }
+                        delay(TELEMETRY_POLL_MS)
+                    }
+                } finally {
+                    synchronized(telemetryLock) {
+                        telemetryJob = null
+                    }
                 }
-                val updatedMap = HashMap<String, TrinityTelemetryEvent>(runningVms.size)
-                for (vm in runningVms) {
-                    val mode = runCatching { TrinityMode.valueOf(vm.trinityMode) }
-                        .getOrDefault(TrinityMode.PERFORMANCE)
-                    val raw = ConcordeNativeBridge.getTrinityMetricsJson(vm.id)
-                    updatedMap[vm.id] = parseTelemetryJson(vm, mode, raw)
-                }
-                _liveTelemetry.value = updatedMap
-                delay(TELEMETRY_POLL_MS)
             }
         }
     }
+
+    private suspend fun handleNativeExit(vm: VmInstanceEntity, targetState: String, errorSubtitle: String?) {
+        val startMs = bootTimestampsMs.remove(vm.id) ?: vm.bootTimestampMs.takeIf { it > 0L }
+        val addedSeconds = if (startMs != null) {
+            ((System.currentTimeMillis() - startMs) / 1000L).coerceAtLeast(0L)
+        } else {
+            0L
+        }
+        vmDao.updateStateUptimeAndBootTimestamp(vm.id, targetState, vm.uptimeSeconds + addedSeconds, 0L)
+        _liveTelemetry.update { current -> current - vm.id }
+        if (errorSubtitle != null) {
+            fluidCloud.upsert(
+                FluidCloudEvent(
+                    alertId = vmStatusAlertId(vm.id),
+                    category = FluidAlertCategory.VM_STATUS,
+                    title = vm.name,
+                    subtitle = errorSubtitle,
+                    accentHex = "#EB0028",
+                    active = true,
+                ),
+            )
+        } else {
+            fluidCloud.dismiss(vmStatusAlertId(vm.id))
+        }
+    }
+
+    private fun extractNativeState(rawJson: String): String? = runCatching {
+        telemetryParser.parseToJsonElement(rawJson).jsonObject["state"]?.jsonPrimitive?.content
+    }.getOrNull()
 
     private fun parseTelemetryJson(
         vm: VmInstanceEntity,
@@ -667,7 +1006,7 @@ class ConcordeVmRepository(
         val cpu = obj["cpuPercent"]?.jsonPrimitive?.floatOrNull ?: 0f
         val usedRam = obj["usedRamMb"]?.jsonPrimitive?.intOrNull ?: 0
         val allocRam = obj["allocatedRamMb"]?.jsonPrimitive?.intOrNull ?: vm.allocatedRamMb
-        val fps = obj["fps"]?.jsonPrimitive?.floatOrNull?.toInt() ?: vm.fpsCap
+        val fps = obj["fps"]?.jsonPrimitive?.floatOrNull?.toInt() ?: 0
         val frameTime = obj["frameTimeMs"]?.jsonPrimitive?.floatOrNull ?: 0f
         val thermal = obj["thermalCelsius"]?.jsonPrimitive?.floatOrNull ?: 36.0f
         TrinityTelemetryEvent(
@@ -693,6 +1032,109 @@ class ConcordeVmRepository(
             mode = mode,
             thermalCelsius = 36.0f,
         )
+    }
+
+    private suspend fun linkInstalledRomToVm(
+        targetVmId: String?,
+        version: String,
+        rootfs: File,
+    ) {
+        val vm = if (!targetVmId.isNullOrBlank()) {
+            vmDao.getById(targetVmId)
+        } else {
+            vmDao.getAll().firstOrNull()
+        } ?: return
+        vmDao.updateRomInfo(vm.id, version, rootfs.absolutePath)
+        val profile = identitySpoofer.parseProfile(vm.spoofProfileJson)
+        runCatching {
+            identitySpoofer.applyProfile(vm.id, ensureVmDirectories(vm.id), rootfs, profile)
+        }
+    }
+
+    private fun swapDirectoryAtomically(sourceDir: File, targetDir: File) {
+        val backupDir = File(targetDir.parentFile, ".${targetDir.name}-backup-${UUID.randomUUID()}")
+        val hadExisting = targetDir.exists()
+        var swapSucceeded = false
+        if (hadExisting) {
+            snapshotEngine.moveDirectory(targetDir, backupDir)
+        }
+        try {
+            snapshotEngine.moveDirectory(sourceDir, targetDir)
+            swapSucceeded = true
+        } catch (t: Throwable) {
+            if (hadExisting && backupDir.exists()) {
+                if (targetDir.exists()) targetDir.deleteRecursively()
+                runCatching { snapshotEngine.moveDirectory(backupDir, targetDir) }
+            }
+            throw t
+        } finally {
+            if (swapSucceeded && backupDir.exists()) {
+                backupDir.deleteRecursively()
+            }
+        }
+    }
+
+    private fun writeTextAtomically(target: File, content: String) {
+        target.parentFile?.mkdirs()
+        val tempFile = File(target.parentFile, ".${target.name}.${UUID.randomUUID()}.tmp")
+        try {
+            FileOutputStream(tempFile).use { fos ->
+                fos.write(content.toByteArray(StandardCharsets.UTF_8))
+                fos.fd.sync()
+            }
+            moveFileAtomically(tempFile, target)
+        } catch (t: Throwable) {
+            tempFile.delete()
+            throw t
+        }
+    }
+
+    private fun moveFileAtomically(source: File, destination: File) {
+        try {
+            Files.move(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.ATOMIC_MOVE,
+            )
+        } catch (_: Exception) {
+            Files.move(
+                source.toPath(),
+                destination.toPath(),
+                StandardCopyOption.REPLACE_EXISTING,
+            )
+        }
+    }
+
+    private fun sendRawJsonRpcToSudSocketIfPresent(socketFile: File, jsonRpcPayload: String) {
+        if (!socketFile.exists()) return
+        runCatching {
+            LocalSocket().use { socket ->
+                socket.connect(LocalSocketAddress(socketFile.absolutePath, LocalSocketAddress.Namespace.FILESYSTEM))
+                socket.soTimeout = 1000
+                socket.outputStream.use { out ->
+                    out.write(jsonRpcPayload.toByteArray(StandardCharsets.UTF_8))
+                    out.write('\n'.code)
+                    out.flush()
+                }
+            }
+        }
+    }
+
+    private fun sanitizeSegment(raw: String, fallback: String): String = raw
+        .substringAfterLast('/')
+        .substringAfterLast('\\')
+        .replace(Regex("[^A-Za-z0-9._-]"), "_")
+        .replace("..", "_")
+        .trim()
+        .ifBlank { fallback }
+
+    private fun effectiveRootfsDir(vm: VmInstanceEntity): File {
+        if (vm.installedRootfsPath.isNotBlank()) {
+            val candidate = File(vm.installedRootfsPath)
+            if (candidate.isDirectory) return candidate
+        }
+        return rootfsDir(vm.id)
     }
 
     private fun dispatchControlMessage(vmId: String, message: ConcordeControlMessage): String {
@@ -730,5 +1172,6 @@ class ConcordeVmRepository(
         const val STATE_RUNNING: String = "RUNNING"
         const val STATE_ERROR: String = "ERROR"
         private const val TELEMETRY_POLL_MS: Long = 1000L
+        private const val IO_BUFFER_SIZE: Int = 64 * 1024
     }
 }

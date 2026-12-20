@@ -10,6 +10,9 @@ import androidx.room.Query
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.Update
+import androidx.room.Upsert
+import androidx.room.migration.Migration
+import androidx.sqlite.db.SupportSQLiteDatabase
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -23,7 +26,7 @@ interface VmInstanceDao {
     @Query("SELECT * FROM vm_instances WHERE id = :vmId LIMIT 1")
     suspend fun getById(vmId: String): VmInstanceEntity?
 
-    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    @Upsert
     suspend fun upsert(entity: VmInstanceEntity)
 
     @Update
@@ -34,6 +37,48 @@ interface VmInstanceDao {
 
     @Query("UPDATE vm_instances SET state = :state, uptimeSeconds = :uptimeSeconds WHERE id = :vmId")
     suspend fun updateStateAndUptime(vmId: String, state: String, uptimeSeconds: Long)
+
+    @Query("UPDATE vm_instances SET state = :state, uptimeSeconds = :uptimeSeconds, bootTimestampMs = :bootTimestampMs WHERE id = :vmId")
+    suspend fun updateStateUptimeAndBootTimestamp(
+        vmId: String,
+        state: String,
+        uptimeSeconds: Long,
+        bootTimestampMs: Long,
+    )
+
+    @Query("UPDATE vm_instances SET bootTimestampMs = :bootTimestampMs WHERE id = :vmId")
+    suspend fun updateBootTimestamp(vmId: String, bootTimestampMs: Long)
+
+    @Query("UPDATE vm_instances SET resolutionWidth = :resolutionWidth, resolutionHeight = :resolutionHeight, dpi = :dpi, fpsCap = :fpsCap WHERE id = :vmId")
+    suspend fun updateDisplayConfig(
+        vmId: String,
+        resolutionWidth: Int,
+        resolutionHeight: Int,
+        dpi: Int,
+        fpsCap: Int,
+    )
+
+    @Query("UPDATE vm_instances SET allocatedRamMb = :allocatedRamMb WHERE id = :vmId")
+    suspend fun updateRam(vmId: String, allocatedRamMb: Int)
+
+    @Query("UPDATE vm_instances SET trinityMode = :trinityMode WHERE id = :vmId")
+    suspend fun updateTrinityMode(vmId: String, trinityMode: String)
+
+    @Query("UPDATE vm_instances SET rootEnabled = :rootEnabled, stealthUnmount = :stealthUnmount WHERE id = :vmId")
+    suspend fun updateRootConfig(vmId: String, rootEnabled: Boolean, stealthUnmount: Boolean)
+
+    @Query("UPDATE vm_instances SET romVersion = :romVersion, installedRootfsPath = :installedRootfsPath WHERE id = :vmId")
+    suspend fun updateRomInfo(vmId: String, romVersion: String, installedRootfsPath: String)
+
+    @Query("UPDATE vm_instances SET spoofProfileJson = :spoofProfileJson WHERE id = :vmId")
+    suspend fun updateSpoofProfile(vmId: String, spoofProfileJson: String)
+
+    @Query("UPDATE vm_instances SET state = :stoppedState, bootTimestampMs = 0 WHERE state IN (:bootingState, :runningState)")
+    suspend fun reconcileStaleActiveStates(
+        bootingState: String,
+        runningState: String,
+        stoppedState: String,
+    ): Int
 
     @Query("DELETE FROM vm_instances WHERE id = :vmId")
     suspend fun deleteById(vmId: String)
@@ -59,7 +104,7 @@ interface SnapshotDao {
 
 @Database(
     entities = [VmInstanceEntity::class, SnapshotEntity::class],
-    version = 1,
+    version = 2,
     exportSchema = false,
 )
 abstract class VmDatabase : RoomDatabase() {
@@ -68,6 +113,13 @@ abstract class VmDatabase : RoomDatabase() {
 
     companion object {
         private const val DATABASE_NAME = "concorde_hypervisor.db"
+
+        val MIGRATION_1_2: Migration = object : Migration(1, 2) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE vm_instances ADD COLUMN bootTimestampMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE vm_instances ADD COLUMN installedRootfsPath TEXT NOT NULL DEFAULT ''")
+            }
+        }
 
         @Volatile
         private var instance: VmDatabase? = null
@@ -79,6 +131,7 @@ abstract class VmDatabase : RoomDatabase() {
                     VmDatabase::class.java,
                     DATABASE_NAME,
                 )
+                    .addMigrations(MIGRATION_1_2)
                     .fallbackToDestructiveMigration()
                     .build()
                     .also { instance = it }

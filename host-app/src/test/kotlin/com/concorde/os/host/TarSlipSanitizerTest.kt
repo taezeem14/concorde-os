@@ -88,14 +88,60 @@ class TarSlipSanitizerTest {
         )
     }
 
+    @Test
+    fun `rewrites root-anchored internal android symlink to relative target`() {
+        val root = tempFolder.newFolder("rootfs")
+        val relative = extractor.resolveSafeLinkTarget(
+            destinationRoot = root,
+            entryName = "system/bin/ls",
+            linkTarget = "/system/bin/toybox",
+        )
+        assertEquals("toybox", relative)
+    }
+
     @Test(expected = ArchiveSecurityException::class)
-    fun `rejects absolute symlink target`() {
+    fun `rejects escaping absolute symlink target`() {
         val root = tempFolder.newFolder("rootfs")
         extractor.resolveSafeEntryTarget(
             destinationRoot = root,
             entryName = "system/bin/evil",
-            linkTarget = "/system/bin/sh",
+            linkTarget = "/../../etc/passwd",
         )
+    }
+
+    @Test(expected = ArchiveSecurityException::class)
+    fun `rejects root directory symlink target`() {
+        val root = tempFolder.newFolder("rootfs")
+        extractor.resolveSafeEntryTarget(
+            destinationRoot = root,
+            entryName = "system/bin/rootlink",
+            linkTarget = "/",
+        )
+    }
+
+    @Test
+    fun `packed directories preserve 0755 mode`() {
+        val src = tempFolder.newFolder("pack_src")
+        File(src, "system/bin").mkdirs()
+        File(src, "system/bin/hello").writeText("hi")
+        val archive = File(tempFolder.root, "modes.tar.zst")
+        extractor.pack(src, archive)
+
+        java.io.FileInputStream(archive).use { fis ->
+            extractor.openZstdInputStream(java.io.BufferedInputStream(fis)).use { zstdIn ->
+                org.apache.commons.compress.archivers.tar.TarArchiveInputStream(zstdIn).use { tarIn ->
+                    var sawSystemDir = false
+                    while (true) {
+                        val entry = tarIn.nextEntry ?: break
+                        if (entry.isDirectory && entry.name.trimEnd('/') == "system") {
+                            assertEquals(0x1ED, entry.mode and 0x1FF)
+                            sawSystemDir = true
+                        }
+                    }
+                    assertTrue("Expected system/ directory entry in packed archive", sawSystemDir)
+                }
+            }
+        }
     }
 
     @Test

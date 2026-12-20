@@ -6,29 +6,37 @@ import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.displayCutoutPadding
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDownload
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Memory
@@ -39,10 +47,12 @@ import androidx.compose.material.icons.rounded.Smartphone
 import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.Verified
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -54,8 +64,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -63,15 +74,20 @@ import androidx.compose.ui.unit.sp
 import com.concorde.os.design.components.AutoDarkAppIcon
 import com.concorde.os.design.components.OxygenGroupedCard
 import com.concorde.os.design.components.OxygenHairlineDivider
+import com.concorde.os.design.motion.oxygenEntranceReveal
+import com.concorde.os.design.motion.oxygenPressScale
 import com.concorde.os.design.motion.oxygenRubberBandOverscroll
-import com.concorde.os.design.motion.silkySpring
+import com.concorde.os.design.motion.oxygenShimmer
+import com.concorde.os.design.theme.ConcordeMonoFontFamily
 import com.concorde.os.design.theme.OxygenShapes
 import com.concorde.os.design.theme.OxygenSpacing
 import com.concorde.os.design.theme.OxygenTheme
 import com.concorde.os.design.theme.RedOneText
+import com.concorde.os.design.theme.oxygenSemanticText
 import com.concorde.os.host.data.OtaDownloadState
 import com.concorde.os.protocol.RomReleaseEntry
 import java.io.IOException
+import kotlin.math.roundToInt
 
 private data class SuiteAppMeta(
     val packageTitle: String,
@@ -80,6 +96,7 @@ private data class SuiteAppMeta(
     val accent: Color,
 )
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun RomHubScreen(
     viewModel: ConcordeHostViewModel,
@@ -88,7 +105,11 @@ fun RomHubScreen(
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
-    val topPadding = if (hasFluidPill) 60.dp else 14.dp
+    val clipboardManager = LocalClipboardManager.current
+    val topPadding = if (hasFluidPill) 64.dp else 14.dp
+    val isTransferActive = otaState is OtaDownloadState.Downloading ||
+        otaState is OtaDownloadState.VerifyingAndExtracting ||
+        otaState is OtaDownloadState.CheckingManifest
 
     val sideloadLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -149,6 +170,7 @@ fun RomHubScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .statusBarsPadding()
+                .displayCutoutPadding()
                 .oxygenRubberBandOverscroll(),
             contentPadding = PaddingValues(
                 start = OxygenSpacing.screenGutter,
@@ -161,27 +183,41 @@ fun RomHubScreen(
             // OxygenOS 16 Software Update Title Bar
             item {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .oxygenEntranceReveal(index = 0, replayKey = "rom_hdr"),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "ROM Hub",
                             style = OxygenTheme.typography.headlineLarge,
                             color = OxygenTheme.colors.textPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                         Text(
                             text = "Software Update • OTA & Sideload",
                             style = OxygenTheme.typography.labelMedium,
                             color = OxygenTheme.colors.textSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    val refreshInteraction = remember { MutableInteractionSource() }
                     Surface(
                         modifier = Modifier
-                            .size(40.dp)
+                            .size(48.dp)
+                            .oxygenPressScale(refreshInteraction, pressedScale = 0.90f, enabled = !isTransferActive)
                             .clip(CircleShape)
-                            .clickable { viewModel.refreshOtaManifest() },
+                            .clickable(
+                                interactionSource = refreshInteraction,
+                                indication = null,
+                                enabled = !isTransferActive,
+                                onClick = { viewModel.refreshOtaManifest() },
+                            ),
                         color = OxygenTheme.colors.elevatedCard,
                         shape = CircleShape,
                     ) {
@@ -189,7 +225,11 @@ fun RomHubScreen(
                             Icon(
                                 imageVector = Icons.Rounded.Refresh,
                                 contentDescription = "Check for Updates",
-                                tint = OxygenTheme.colors.textPrimary,
+                                tint = if (isTransferActive) {
+                                    OxygenTheme.colors.textTertiary
+                                } else {
+                                    OxygenTheme.colors.textPrimary
+                                },
                                 modifier = Modifier.size(20.dp),
                             )
                         }
@@ -197,10 +237,12 @@ fun RomHubScreen(
                 }
             }
 
-            // Luminous ConcordeOS 16.0.0 • Break Mach Hero Banner
+            // Luminous ConcordeOS 16.0.0 • Break Mach Hero Banner with specular shimmer sweep
             item {
                 Surface(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .oxygenEntranceReveal(index = 1, replayKey = "rom_hero"),
                     shape = OxygenShapes.bentoShape,
                     color = if (OxygenTheme.colors.isDark) Color(0xFF101014) else Color(0xFFFFFFFF),
                     tonalElevation = 0.dp,
@@ -208,6 +250,15 @@ fun RomHubScreen(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .oxygenShimmer(
+                                enabled = isTransferActive || otaState is OtaDownloadState.Idle,
+                                highlightColor = if (OxygenTheme.colors.isDark) {
+                                    Color.White.copy(alpha = 0.08f)
+                                } else {
+                                    OxygenTheme.colors.signatureRed.copy(alpha = 0.06f)
+                                },
+                                durationMs = 2600,
+                            )
                             .background(
                                 Brush.linearGradient(
                                     colors = listOf(
@@ -217,7 +268,7 @@ fun RomHubScreen(
                                     ),
                                 ),
                             )
-                            .padding(22.dp),
+                            .padding(20.dp),
                     ) {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -241,7 +292,7 @@ fun RomHubScreen(
                                 }
                                 StatusPillBadge(
                                     text = "$displayedArch • GSI",
-                                    accent = OxygenTheme.colors.trinityEmerald,
+                                    accent = oxygenSemanticText(OxygenTheme.colors.trinityEmerald, OxygenTheme.colors.isDark),
                                     icon = Icons.Rounded.Memory,
                                 )
                             }
@@ -249,32 +300,36 @@ fun RomHubScreen(
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                 RedOneText(
                                     text = "ConcordeOS 16.0.0",
-                                    style = OxygenTheme.typography.displaySmall.copy(
+                                    style = OxygenTheme.typography.headlineLarge.copy(
                                         fontWeight = FontWeight.SemiBold,
-                                        letterSpacing = (-0.8).sp,
+                                        letterSpacing = (-0.6).sp,
                                     ),
                                     baseColor = OxygenTheme.colors.textPrimary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                                 RedOneText(
                                     text = "$displayedVersion • $displayedCodename",
                                     style = OxygenTheme.typography.titleMedium,
                                     baseColor = OxygenTheme.colors.textSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
                                 )
                             }
 
-                            Row(
+                            FlowRow(
                                 horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                                verticalArrangement = Arrangement.spacedBy(8.dp),
                             ) {
                                 StatusPillBadge(
                                     text = "Android ${activeRelease?.androidBaseVersion ?: "16"} Base",
-                                    accent = OxygenTheme.colors.oxygenBlue,
+                                    accent = oxygenSemanticText(OxygenTheme.colors.oxygenBlue, OxygenTheme.colors.isDark),
                                     icon = Icons.Rounded.SystemUpdate,
                                 )
                                 if (activeRelease?.preRooted != false) {
                                     StatusPillBadge(
                                         text = activeRelease?.rootProvider ?: "concorde-sud",
-                                        accent = OxygenTheme.colors.signatureRed,
+                                        accent = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark),
                                         icon = Icons.Rounded.Security,
                                     )
                                 }
@@ -284,30 +339,29 @@ fun RomHubScreen(
                 }
             }
 
-            // Live OTA Download / Verification / Sideload Action Card
+            // Live OTA Download / Verification / Cancel / Retry / Sideload Action Card
             item {
                 OtaStatusActionCard(
                     otaState = otaState,
                     latestRelease = activeRelease,
+                    isTransferActive = isTransferActive,
                     onCheckUpdates = { viewModel.refreshOtaManifest() },
                     onDownloadRelease = { viewModel.startOtaDownloadAndInstall(it) },
+                    onCancelTransfer = { viewModel.cancelActiveOta() },
                     onSideloadClick = {
-                        sideloadLauncher.launch(
-                            arrayOf(
-                                "application/zstd",
-                                "application/x-zstd",
-                                "application/x-tar",
-                                "application/octet-stream",
-                                "*/*",
-                            ),
-                        )
+                        // Use "*/*" alone so Android 9 (API 28) DocumentsUI never grays out .tar.zst files.
+                        sideloadLauncher.launch(arrayOf("*/*"))
                     },
+                    modifier = Modifier.oxygenEntranceReveal(index = 2, replayKey = "rom_ota"),
                 )
             }
 
             // Grouped 20.dp Official Changelog Card
             item {
-                OxygenGroupedCard(sectionTitle = "Official Changelog") {
+                OxygenGroupedCard(
+                    sectionTitle = "Official Changelog",
+                    modifier = Modifier.oxygenEntranceReveal(index = 3, replayKey = "rom_changelog"),
+                ) {
                     displayedChangelog.forEachIndexed { index, note ->
                         Row(
                             modifier = Modifier
@@ -364,42 +418,69 @@ fun RomHubScreen(
                             valueColor = OxygenTheme.colors.textSecondary,
                         )
                     }
+                    val isFallback = (otaState as? OtaDownloadState.ManifestReady)?.isFallbackCatalog == true
                     val digest = when (otaState) {
                         is OtaDownloadState.Installed -> otaState.sha256
                         is OtaDownloadState.ManifestReady -> activeRelease?.sha256.orEmpty()
                         else -> ""
                     }
+                    val hasRealDigest = digest.length == 64 && digest.any { it != '0' }
                     if (digest.isNotBlank()) {
                         OxygenHairlineDivider()
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clickable(enabled = hasRealDigest) {
+                                    clipboardManager.setText(AnnotatedString(digest))
+                                    viewModel.showToast("SHA-256 copied to clipboard")
+                                }
                                 .padding(vertical = 12.dp),
                             verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
                             Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
                                 verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Verified,
-                                    contentDescription = null,
-                                    tint = OxygenTheme.colors.trinityEmerald,
-                                    modifier = Modifier.size(16.dp),
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = if (hasRealDigest && !isFallback) {
+                                            Icons.Rounded.Verified
+                                        } else {
+                                            Icons.Rounded.WarningAmber
+                                        },
+                                        contentDescription = null,
+                                        tint = oxygenSemanticText(
+                                            if (hasRealDigest && !isFallback) OxygenTheme.colors.trinityEmerald else OxygenTheme.colors.warningAmber,
+                                            OxygenTheme.colors.isDark,
+                                        ),
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = if (hasRealDigest && !isFallback) "SHA-256 Digest" else "Offline Catalog (Unverified)",
+                                        style = OxygenTheme.typography.labelMedium,
+                                        color = OxygenTheme.colors.textSecondary,
+                                    )
+                                }
+                                if (hasRealDigest) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = "Copy SHA-256",
+                                        tint = OxygenTheme.colors.textTertiary,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                }
+                            }
+                            SelectionContainer {
                                 Text(
-                                    text = "SHA-256 Digest",
-                                    style = OxygenTheme.typography.labelMedium,
-                                    color = OxygenTheme.colors.textSecondary,
+                                    text = if (hasRealDigest) digest else "Refresh online to fetch verified release checksum.",
+                                    style = OxygenTheme.typography.bodySmall.copy(fontFamily = ConcordeMonoFontFamily),
+                                    color = OxygenTheme.colors.textPrimary,
                                 )
                             }
-                            Text(
-                                text = digest,
-                                style = OxygenTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
-                                color = OxygenTheme.colors.textPrimary,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
                         }
                     }
                 }
@@ -463,11 +544,18 @@ fun RomHubScreen(
 private fun OtaStatusActionCard(
     otaState: OtaDownloadState,
     latestRelease: RomReleaseEntry?,
+    isTransferActive: Boolean,
     onCheckUpdates: () -> Unit,
     onDownloadRelease: (RomReleaseEntry) -> Unit,
+    onCancelTransfer: () -> Unit,
     onSideloadClick: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    OxygenGroupedCard(verticalPadding = 16.dp) {
+    val emeraldInk = oxygenSemanticText(OxygenTheme.colors.trinityEmerald, OxygenTheme.colors.isDark)
+    val amberInk = oxygenSemanticText(OxygenTheme.colors.warningAmber, OxygenTheme.colors.isDark)
+    val redInk = oxygenSemanticText(OxygenTheme.colors.signatureRed, OxygenTheme.colors.isDark)
+
+    OxygenGroupedCard(modifier = modifier, verticalPadding = 16.dp) {
         Column(
             modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -532,19 +620,27 @@ private fun OtaStatusActionCard(
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.Verified,
+                            imageVector = if (otaState.isFallbackCatalog) Icons.Rounded.WarningAmber else Icons.Rounded.Verified,
                             contentDescription = null,
-                            tint = OxygenTheme.colors.trinityEmerald,
+                            tint = if (otaState.isFallbackCatalog) amberInk else emeraldInk,
                             modifier = Modifier.size(24.dp),
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             RedOneText(
-                                text = "Release ${otaState.manifest.latestVersion} available",
+                                text = if (otaState.isFallbackCatalog) {
+                                    "Offline preview (${otaState.manifest.latestVersion})"
+                                } else {
+                                    "Release ${otaState.manifest.latestVersion} available"
+                                },
                                 style = OxygenTheme.typography.titleSmall,
                                 baseColor = OxygenTheme.colors.textPrimary,
                             )
                             Text(
-                                text = "Channel: ${otaState.manifest.channel} • ${otaState.manifest.releases.size} release(s)",
+                                text = if (otaState.isFallbackCatalog) {
+                                    "Could not reach GitHub Releases; connect and refresh before downloading."
+                                } else {
+                                    "Channel: ${otaState.manifest.channel} • ${otaState.manifest.releases.size} release(s)"
+                                },
                                 style = OxygenTheme.typography.bodySmall,
                                 color = OxygenTheme.colors.textSecondary,
                             )
@@ -553,14 +649,15 @@ private fun OtaStatusActionCard(
                 }
 
                 is OtaDownloadState.Downloading -> {
-                    val ratio = if (otaState.totalBytes > 0L) {
+                    val hasKnownTotal = otaState.totalBytes > 0L
+                    val ratio = if (hasKnownTotal) {
                         (otaState.bytesRead.toFloat() / otaState.totalBytes.toFloat()).coerceIn(0f, 1f)
                     } else {
                         0f
                     }
                     val animatedRatio by animateFloatAsState(
                         targetValue = ratio,
-                        animationSpec = silkySpring(),
+                        animationSpec = tween(durationMillis = 220),
                         label = "OtaDownloadProgress",
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -573,32 +670,47 @@ private fun OtaStatusActionCard(
                                 text = "Downloading ${otaState.version}",
                                 style = OxygenTheme.typography.titleSmall,
                                 baseColor = OxygenTheme.colors.textPrimary,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                            Spacer(modifier = Modifier.width(8.dp))
                             RedOneText(
-                                text = "${(ratio * 100f).toInt()}%",
+                                text = if (hasKnownTotal) "${(ratio * 100f).roundToInt()}%" else "LIVE",
                                 style = OxygenTheme.typography.labelLarge,
-                                baseColor = OxygenTheme.colors.signatureRed,
+                                baseColor = redInk,
                             )
                         }
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(7.dp)
-                                .clip(CircleShape)
-                                .background(OxygenTheme.colors.secondaryContainer),
-                        ) {
+                        if (hasKnownTotal) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(animatedRatio)
-                                    .fillMaxHeight()
+                                    .fillMaxWidth()
+                                    .height(7.dp)
                                     .clip(CircleShape)
-                                    .background(OxygenTheme.colors.signatureRed),
+                                    .background(OxygenTheme.colors.secondaryContainer),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxWidth(animatedRatio.coerceIn(0f, 1f))
+                                        .fillMaxHeight()
+                                        .clip(CircleShape)
+                                        .background(OxygenTheme.colors.signatureRed),
+                                )
+                            }
+                        } else {
+                            LinearProgressIndicator(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(7.dp)
+                                    .clip(CircleShape),
+                                color = OxygenTheme.colors.signatureRed,
+                                trackColor = OxygenTheme.colors.secondaryContainer,
                             )
                         }
                         Text(
                             text = buildString {
                                 append(formatByteCount(otaState.bytesRead))
-                                if (otaState.totalBytes > 0L) {
+                                if (hasKnownTotal) {
                                     append(" / ")
                                     append(formatByteCount(otaState.totalBytes))
                                 }
@@ -614,25 +726,31 @@ private fun OtaStatusActionCard(
                 }
 
                 is OtaDownloadState.VerifyingAndExtracting -> {
+                    val safeTarget = if (otaState.progress.isFinite()) otaState.progress.coerceIn(0f, 1f) else 0f
                     val animatedProgress by animateFloatAsState(
-                        targetValue = otaState.progress.coerceIn(0f, 1f),
-                        animationSpec = silkySpring(),
+                        targetValue = safeTarget,
+                        animationSpec = tween(durationMillis = 220),
                         label = "OtaVerifyProgress",
                     )
                     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
                                 text = otaState.stage,
                                 style = OxygenTheme.typography.titleSmall,
                                 color = OxygenTheme.colors.textPrimary,
+                                modifier = Modifier.weight(1f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
+                            Spacer(modifier = Modifier.width(8.dp))
                             RedOneText(
-                                text = "${(animatedProgress * 100f).toInt()}%",
+                                text = "${(animatedProgress.coerceIn(0f, 1f) * 100f).roundToInt()}%",
                                 style = OxygenTheme.typography.labelLarge,
-                                baseColor = OxygenTheme.colors.trinityEmerald,
+                                baseColor = emeraldInk,
                             )
                         }
                         Box(
@@ -644,7 +762,7 @@ private fun OtaStatusActionCard(
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxWidth(animatedProgress)
+                                    .fillMaxWidth(animatedProgress.coerceIn(0f, 1f))
                                     .fillMaxHeight()
                                     .clip(CircleShape)
                                     .background(OxygenTheme.colors.trinityEmerald),
@@ -666,7 +784,7 @@ private fun OtaStatusActionCard(
                         Icon(
                             imageVector = Icons.Rounded.CheckCircle,
                             contentDescription = null,
-                            tint = OxygenTheme.colors.trinityEmerald,
+                            tint = emeraldInk,
                             modifier = Modifier.size(26.dp),
                         )
                         Column(modifier = Modifier.weight(1f)) {
@@ -677,7 +795,7 @@ private fun OtaStatusActionCard(
                             )
                             Text(
                                 text = otaState.rootfsPath,
-                                style = OxygenTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                                style = OxygenTheme.typography.bodySmall.copy(fontFamily = ConcordeMonoFontFamily),
                                 color = OxygenTheme.colors.textSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
@@ -694,14 +812,14 @@ private fun OtaStatusActionCard(
                         Icon(
                             imageVector = Icons.Rounded.ErrorOutline,
                             contentDescription = null,
-                            tint = OxygenTheme.colors.signatureRed,
+                            tint = redInk,
                             modifier = Modifier.size(24.dp),
                         )
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "Update Notice",
                                 style = OxygenTheme.typography.titleSmall,
-                                color = OxygenTheme.colors.signatureRed,
+                                color = redInk,
                             )
                             Text(
                                 text = otaState.reason,
@@ -713,83 +831,159 @@ private fun OtaStatusActionCard(
                 }
             }
 
+            val retryRelease = (otaState as? OtaDownloadState.Error)?.retryRelease
+            val canDownload = latestRelease != null && (otaState as? OtaDownloadState.ManifestReady)?.isFallbackCatalog != true
+            val primaryInteraction = remember { MutableInteractionSource() }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
-                if (latestRelease != null) {
-                    Button(
-                        onClick = { onDownloadRelease(latestRelease) },
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(46.dp),
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = OxygenTheme.colors.signatureRed,
-                            contentColor = Color.White,
-                        ),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.CloudDownload,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Download & Install",
-                            style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            maxLines = 1,
-                        )
+                when {
+                    otaState is OtaDownloadState.Downloading || otaState is OtaDownloadState.VerifyingAndExtracting -> {
+                        Button(
+                            onClick = onCancelTransfer,
+                            interactionSource = primaryInteraction,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .oxygenPressScale(primaryInteraction),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = OxygenTheme.colors.secondaryContainer,
+                                contentColor = OxygenTheme.colors.textPrimary,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Cancel Transfer",
+                                style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                } else {
-                    Button(
-                        onClick = onCheckUpdates,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(46.dp),
-                        shape = CircleShape,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = OxygenTheme.colors.signatureRed,
-                            contentColor = Color.White,
-                        ),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Refresh,
-                            contentDescription = null,
-                            modifier = Modifier.size(18.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = "Check Updates",
-                            style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
-                            maxLines = 1,
-                        )
+                    retryRelease != null -> {
+                        Button(
+                            onClick = { onDownloadRelease(retryRelease) },
+                            interactionSource = primaryInteraction,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .oxygenPressScale(primaryInteraction),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = OxygenTheme.colors.signatureRed,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Retry Download",
+                                style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    canDownload -> {
+                        Button(
+                            onClick = { onDownloadRelease(latestRelease!!) },
+                            interactionSource = primaryInteraction,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .oxygenPressScale(primaryInteraction),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = OxygenTheme.colors.signatureRed,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudDownload,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Download & Install",
+                                style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    else -> {
+                        Button(
+                            onClick = onCheckUpdates,
+                            enabled = !isTransferActive,
+                            interactionSource = primaryInteraction,
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(46.dp)
+                                .oxygenPressScale(primaryInteraction, enabled = !isTransferActive),
+                            shape = CircleShape,
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = OxygenTheme.colors.signatureRed,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Refresh,
+                                contentDescription = null,
+                                modifier = Modifier.size(18.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = "Check Updates",
+                                style = OxygenTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
 
+                val sideInteraction = remember { MutableInteractionSource() }
                 Surface(
                     modifier = Modifier
                         .height(46.dp)
+                        .oxygenPressScale(sideInteraction, pressedScale = 0.94f, enabled = !isTransferActive)
                         .clip(CircleShape)
-                        .clickable(onClick = onSideloadClick),
-                    color = OxygenTheme.colors.secondaryContainer,
+                        .clickable(
+                            interactionSource = sideInteraction,
+                            indication = null,
+                            enabled = !isTransferActive,
+                            onClick = onSideloadClick,
+                        ),
+                    color = OxygenTheme.colors.secondaryContainer.copy(alpha = if (isTransferActive) 0.5f else 1f),
                     shape = CircleShape,
                 ) {
                     Row(
-                        modifier = Modifier.padding(horizontal = 16.dp),
+                        modifier = Modifier.padding(horizontal = 14.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Rounded.FolderOpen,
                             contentDescription = "Sideload Local .tar.zst",
-                            tint = OxygenTheme.colors.textPrimary,
+                            tint = if (isTransferActive) OxygenTheme.colors.textTertiary else OxygenTheme.colors.textPrimary,
                             modifier = Modifier.size(18.dp),
                         )
                         Text(
                             text = ".tar.zst",
                             style = OxygenTheme.typography.labelLarge,
-                            color = OxygenTheme.colors.textPrimary,
+                            color = if (isTransferActive) OxygenTheme.colors.textTertiary else OxygenTheme.colors.textPrimary,
                         )
                     }
                 }
@@ -804,6 +998,7 @@ private fun IntegrityRow(
     value: String,
     valueColor: Color,
 ) {
+    val accessibleValueColor = oxygenSemanticText(valueColor, OxygenTheme.colors.isDark)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -815,13 +1010,22 @@ private fun IntegrityRow(
             text = label,
             style = OxygenTheme.typography.bodyMedium,
             color = OxygenTheme.colors.textSecondary,
+            modifier = Modifier.weight(0.45f),
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
         Spacer(modifier = Modifier.width(12.dp))
         Text(
             text = value,
             style = OxygenTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
-            color = valueColor,
-            maxLines = 1,
+            color = if (valueColor == OxygenTheme.colors.textPrimary || valueColor == OxygenTheme.colors.textSecondary) {
+                valueColor
+            } else {
+                accessibleValueColor
+            },
+            modifier = Modifier.weight(0.55f),
+            textAlign = androidx.compose.ui.text.style.TextAlign.End,
+            maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
     }
