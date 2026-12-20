@@ -64,12 +64,19 @@ jobs:
           chmod +x gradlew
           set -o pipefail
           if ! ./gradlew :host-app:assembleDebug :host-app:assembleRelease --stacktrace 2>&1 | tee /tmp/gradle-host.log; then
-            python3 - <<'PY'
+          python3 - <<'PY'
           import pathlib, re
           lines = pathlib.Path("/tmp/gradle-host.log").read_text(errors="replace").splitlines()
-          hits = [ln for ln in lines if re.search(r"(^e: |error:|FAILED|FAILURE:|What went wrong|Caused by:|> .*)", ln)]
-          for ln in hits[:15]:
-              safe = ln.replace("%", "%25").replace("\r", "").replace("\n", " ")[:300]
+          hits = [ln.strip() for ln in lines if re.search(r"(^e: |error:|FAILED$|\* What went wrong:|Caused by:|Execution failed for task|FAILURE:|Could not )", ln)]
+          for i, ln in enumerate(lines):
+              if "* What went wrong:" in ln:
+                  hits.extend(x.strip() for x in lines[i+1:i+6] if x.strip())
+          seen = []
+          for h in hits:
+              if h not in seen:
+                  seen.append(h)
+          for ln in seen[:10]:
+              safe = ln.replace("%", "%25").replace("\r", "").replace("\n", " ")[:280]
               print(f"::error title=GradleHost::{safe}")
           PY
             exit 1
