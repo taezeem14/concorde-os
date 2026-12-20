@@ -155,19 +155,16 @@ jobs:
           python3 - <<'PY'
           import pathlib, re
           lines = pathlib.Path("/tmp/gradle-test.log").read_text(errors="replace").splitlines()
-          hits = []
-          for i, ln in enumerate(lines):
-              if re.search(r"FAILED$|> Task :.*FAILED", ln):
-                  hits.extend(x.strip() for x in lines[max(0, i-12):i+1] if x.strip())
-              if re.search(r"(^e: |error:|ERROR:|fatal error:|undefined reference|missing toolchain|not found|\* What went wrong:|Caused by:|Execution failed for task|FAILURE:|Could not )", ln):
-                  hits.append(ln.strip())
-              if "* What went wrong:" in ln:
-                  hits.extend(x.strip() for x in lines[i+1:i+6] if x.strip())
+          noise = re.compile(r"(^> Task :.*(UP-TO-DATE|FROM-CACHE|SKIPPED|NO-SOURCE)$|^(Starting|To honour|See https|Deprecated Gradle|.*finished\.$))")
+          err_pat = re.compile(r"(^e: |error:|ERROR:|fatal error:|undefined reference|missing toolchain|Permission denied|No such file|not found|warning:.*-Werror|Caused by:|Execution failed for task|FAILURE:|Could not |==> |libtawcroot|binderd|tawcroot/.*\.[cSh]:|clang.*:)")
+          hits = [ln.strip() for ln in lines if ln.strip() and not noise.search(ln.strip()) and err_pat.search(ln)]
+          specific = [h for h in hits if not re.match(r"^(FAILURE:|Caused by:|Execution failed for task)", h)]
+          generic = [h for h in hits if re.match(r"^(FAILURE:|Caused by:|Execution failed for task)", h)]
           seen = []
-          for h in hits:
+          for h in specific + generic:
               if h not in seen:
                   seen.append(h)
-          for ln in seen[:20]:
+          for ln in seen[-10:] if len(specific) > 10 else seen[:10]:
               safe = ln.replace("%", "%25").replace("\r", "").replace("\n", " ")[:280]
               print(f"::error title=GradleTest::{safe}")
           PY
@@ -188,19 +185,16 @@ jobs:
           python3 - <<'PY'
           import pathlib, re
           lines = pathlib.Path("/tmp/gradle-assemble.log").read_text(errors="replace").splitlines()
-          hits = []
-          for i, ln in enumerate(lines):
-              if re.search(r"FAILED$|> Task :.*FAILED", ln):
-                  hits.extend(x.strip() for x in lines[max(0, i-12):i+1] if x.strip())
-              if re.search(r"(^e: |error:|ERROR:|fatal error:|undefined reference|missing toolchain|not found|\* What went wrong:|Caused by:|Execution failed for task|FAILURE:|Could not )", ln):
-                  hits.append(ln.strip())
-              if "* What went wrong:" in ln:
-                  hits.extend(x.strip() for x in lines[i+1:i+6] if x.strip())
+          noise = re.compile(r"(^> Task :.*(UP-TO-DATE|FROM-CACHE|SKIPPED|NO-SOURCE)$|^(Starting|To honour|See https|Deprecated Gradle|.*finished\.$))")
+          err_pat = re.compile(r"(^e: |error:|ERROR:|fatal error:|undefined reference|missing toolchain|Permission denied|No such file|not found|warning:.*-Werror|Caused by:|Execution failed for task|FAILURE:|Could not |==> |libtawcroot|binderd|tawcroot/.*\.[cSh]:|clang.*:)")
+          hits = [ln.strip() for ln in lines if ln.strip() and not noise.search(ln.strip()) and err_pat.search(ln)]
+          specific = [h for h in hits if not re.match(r"^(FAILURE:|Caused by:|Execution failed for task)", h)]
+          generic = [h for h in hits if re.match(r"^(FAILURE:|Caused by:|Execution failed for task)", h)]
           seen = []
-          for h in hits:
+          for h in specific + generic:
               if h not in seen:
                   seen.append(h)
-          for ln in seen[:20]:
+          for ln in seen[-10:] if len(specific) > 10 else seen[:10]:
               safe = ln.replace("%", "%25").replace("\r", "").replace("\n", " ")[:280]
               print(f"::error title=GradleAssemble::{safe}")
           PY
