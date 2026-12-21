@@ -14,8 +14,8 @@ android {
         applicationId = "com.concorde.os.host"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1640
-        versionName = "16.4.0-mach1"
+        versionCode = 1641
+        versionName = "16.4.1-mach1"
 
         ndk {
             abiFilters += listOf("arm64-v8a", "x86_64")

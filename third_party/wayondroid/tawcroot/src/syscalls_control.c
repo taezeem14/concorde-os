@@ -33,10 +33,12 @@
 #include "dispatch.h"
 #include "fastpath.h"
 #include "errno_neg.h"
+#include "handler.h"
 #include "raw_sys.h"
 #include "signal_shadow.h"
 #include "syscalls_control.h"
 #include "sysnr.h"
+#include "tawc_string.h"
 #include "usercopy.h"
 
 #ifndef PR_GET_SECCOMP
@@ -46,6 +48,9 @@
 # define PR_SET_SECCOMP 22
 #endif
 
+#ifndef SIGSEGV
+# define SIGSEGV 11
+#endif
 #ifndef SIGSYS
 # define SIGSYS 31
 #endif
@@ -190,6 +195,19 @@ static long handle_rt_sigaction(const tawcroot_syscall_args *args,
 			if (e < 0) return e;
 			action[3] &= ~SIGSYS_BIT;
 			act = action;
+		}
+		if (sig == SIGSEGV && oldact && sigsetsize == 8) {
+			uint64_t prev[TAWC_KERN_SIGACTION_SIZE / sizeof(uint64_t)];
+			long rv = TAWC_RAW(TAWC_SYS_rt_sigaction, args->a, (long)act,
+					   (long)prev, args->d, 0, 0);
+			if (rv == 0) {
+				if (tawcroot_is_segv_diag_handler((uintptr_t)prev[0]))
+					memset(prev, 0, sizeof prev);
+				if (tawc_copy_to_guest(oldact, prev, sizeof prev) < 0)
+					return TAWC_EFAULT;
+				if (act) tawcroot_fastpath_note_handler(action[0]);
+			}
+			return rv;
 		}
 		long rv = TAWC_RAW(TAWC_SYS_rt_sigaction, args->a, (long)act,
 				   args->c, args->d, 0, 0);

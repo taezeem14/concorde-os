@@ -28,6 +28,15 @@ typedef struct {
 /* Install the SIGSYS handler. Returns 0 / -errno (raw syscall). */
 long tawcroot_install_handler(void);
 
+/* Install a transparent one-shot SIGSEGV diagnostic handler right before
+ * handing off to the guest binary, so early crashes log faulting PC/addr
+ * to stderr (init.log) before re-raising default SIGSEGV. */
+void tawcroot_install_segv_diag(void);
+
+/* True iff `addr` is tawcroot's internal SIGSEGV diagnostic handler (hidden
+ * from guest rt_sigaction oldact queries so ART/sigchain never chains it). */
+int tawcroot_is_segv_diag_handler(uintptr_t addr);
+
 /* Read the most-recent observation. Returns a snapshot — the caller may
  * inspect any field. Single-threaded testhost only (one writer, one
  * reader, plain stores). Defined only under TAWCROOT_TESTHOST; a

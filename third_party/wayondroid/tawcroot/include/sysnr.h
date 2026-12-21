@@ -12,6 +12,7 @@
 # define TAWC_SYS_read           63
 # define TAWC_SYS_write          64
 # define TAWC_SYS_close          57
+# define TAWC_SYS_pipe2          59
 # define TAWC_SYS_getpid        172
 # define TAWC_SYS_waitid         95
 # define TAWC_SYS_uname         160

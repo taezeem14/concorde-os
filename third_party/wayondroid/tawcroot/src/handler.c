@@ -54,6 +54,12 @@ struct kernel_sigaction {
 #ifndef SA_ONSTACK
 # define SA_ONSTACK 0x08000000
 #endif
+#ifndef SA_RESETHAND
+# define SA_RESETHAND 0x80000000UL
+#endif
+#ifndef SIG_UNBLOCK
+# define SIG_UNBLOCK 1
+#endif
 
 extern void tawcroot_sigreturn_trampoline(void);
 extern __attribute__((noreturn)) void tawcroot_sigreturn_from(uintptr_t sp);
@@ -85,8 +91,10 @@ static __attribute__((noreturn)) void resume_guest_signal(ucontext_t *trap)
      * blocks syscall translation, including masks edited by a guest JIT. */
     if (tawc_copy_from_guest(&mask, sizeof mask, mask_ptr) == 0) {
         mask &= ~((uint64_t)1 << (SIGSYS - 1));
-        if (tawc_copy_to_guest(mask_ptr, &mask, sizeof mask) < 0)
+        if (tawc_copy_to_guest(mask_ptr, &mask, sizeof mask) < 0) {
+            tawc_io_str("tawcroot: resume_guest_signal copy_to_guest failed\n");
             tawc_exit_group(128 + SIGSEGV);
+        }
     }
     tawcroot_sigreturn_from(sp);
 }
@@ -253,4 +261,77 @@ long tawcroot_install_handler(void)
 
 	/* sigsetsize = 8 (size of kernel sigset_t on lp64). */
 	return tawc_rt_sigaction(SIGSYS, &sa, NULL, 8);
+}
+
+static void append_hex64(char *dst, size_t cap, size_t *pos, uint64_t v)
+{
+	(void)tawc_str_append(dst, cap, pos, "0x");
+	int started = 0;
+	for (int shift = 60; shift >= 0; shift -= 4) {
+		unsigned d = (unsigned)((v >> shift) & 0xfu);
+		if (d || started || shift == 0) {
+			started = 1;
+			if (*pos + 1 < cap) {
+				dst[(*pos)++] = "0123456789abcdef"[d];
+				dst[*pos] = 0;
+			}
+		}
+	}
+}
+
+static void sigsegv_diag_handler(int sig, siginfo_t *info, void *ucontext)
+{
+	(void)sig;
+	ucontext_t *uc = (ucontext_t *)ucontext;
+	char line[224];
+	size_t pos = 0;
+	line[0] = 0;
+
+	long pid = TAWC_RAW(TAWC_SYS_getpid, 0, 0, 0, 0, 0, 0);
+	long tid = TAWC_RAW(TAWC_SYS_gettid, 0, 0, 0, 0, 0, 0);
+	(void)tawc_str_append(line, sizeof line, &pos, "tawcroot: SIGSEGV pid=");
+	(void)tawc_str_append_dec(line, sizeof line, &pos, pid);
+	(void)tawc_str_append(line, sizeof line, &pos, " code=");
+	(void)tawc_str_append_dec(line, sizeof line, &pos, info ? info->si_code : 0);
+	(void)tawc_str_append(line, sizeof line, &pos, " addr=");
+	append_hex64(line, sizeof line, &pos,
+		     info ? (uint64_t)(uintptr_t)info->si_addr : 0);
+	if (uc) {
+		(void)tawc_str_append(line, sizeof line, &pos, " pc=");
+		append_hex64(line, sizeof line, &pos,
+			     (uint64_t)tawcroot_arch_resume_pc(uc));
+#if defined(__aarch64__)
+		(void)tawc_str_append(line, sizeof line, &pos, " lr=");
+		append_hex64(line, sizeof line, &pos,
+			     (uint64_t)uc->uc_mcontext.regs[30]);
+#endif
+		(void)tawc_str_append(line, sizeof line, &pos, " sp=");
+		append_hex64(line, sizeof line, &pos,
+			     (uint64_t)tawcroot_arch_sp(uc));
+	}
+	(void)tawc_str_append(line, sizeof line, &pos, "\n");
+	(void)TAWC_RAW(TAWC_SYS_write, 2, (long)line, (long)pos, 0, 0, 0);
+
+	/* SA_RESETHAND already restored SIG_DFL; unblock and re-raise SIGSEGV
+	 * so parent waitpid() observes genuine WIFSIGNALED/SIGSEGV status. */
+	uint64_t segv_bit = (uint64_t)1 << (SIGSEGV - 1);
+	(void)TAWC_RAW(TAWC_SYS_rt_sigprocmask, SIG_UNBLOCK,
+		       (long)&segv_bit, 0, 8, 0, 0);
+	(void)TAWC_RAW(TAWC_SYS_tgkill, pid, tid, SIGSEGV, 0, 0, 0);
+	tawc_exit_group(128 + SIGSEGV);
+}
+
+void tawcroot_install_segv_diag(void)
+{
+	struct kernel_sigaction sa;
+	sa.k_sa_handler = sigsegv_diag_handler;
+	sa.sa_flags     = SA_SIGINFO | SA_RESTORER | SA_ONSTACK | SA_RESETHAND;
+	sa.sa_restorer  = tawcroot_sigreturn_trampoline;
+	sa.sa_mask      = ~(uint64_t)0 & ~((uint64_t)1 << (SIGSYS - 1));
+	(void)tawc_rt_sigaction(SIGSEGV, &sa, NULL, 8);
+}
+
+int tawcroot_is_segv_diag_handler(uintptr_t addr)
+{
+	return addr == (uintptr_t)sigsegv_diag_handler;
 }

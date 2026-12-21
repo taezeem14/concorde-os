@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.LocalSocket
 import android.net.LocalSocketAddress
 import android.os.Build
+import android.util.Log
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.Surface
@@ -620,7 +621,17 @@ class ConcordeVmRepository(
                     "error" -> {
                         activeWayondroidVms.remove(vmId)
                         closeWayondroidDisplay(vmId)
-                        handleNativeExit(vm, STATE_ERROR, errorText.ifBlank { "Wayondroid guest exited with error" })
+                        val reason = errorText.ifBlank { "Wayondroid guest exited with error" }
+                        Log.e("WayondroidEngine", "VM $vmId stopped with error: $reason")
+                        handleNativeExit(vm, STATE_ERROR, reason)
+                        scope.launch {
+                            runCatching {
+                                val diag = fetchWayondroidDiagnostics(vmId)
+                                diag.lineSequence().take(120).forEach { line ->
+                                    Log.e("WayondroidEngine", "[diag:$vmId] $line")
+                                }
+                            }
+                        }
                         stopServiceIfIdle()
                     }
                     "stopped" -> {
@@ -1140,6 +1151,21 @@ class ConcordeVmRepository(
                 }
             } else {
                 appendLine("\nNo rootless logs found yet under ${logsDir.absolutePath}")
+            }
+            val kmsgFile = File(vmDir(vmId), "rootless/rootfs/dev/kmsg")
+            if (kmsgFile.isFile && kmsgFile.length() > 0L) {
+                val kmsgLines = runCatching {
+                    kmsgFile.readText(StandardCharsets.UTF_8)
+                        .replace('\u0000', '\n')
+                        .lineSequence()
+                        .map { it.trimEnd() }
+                        .filter { it.isNotBlank() }
+                        .toList()
+                }.getOrDefault(emptyList())
+                if (kmsgLines.isNotEmpty()) {
+                    appendLine("\n--- kmsg ---")
+                    kmsgLines.takeLast(40).forEach { appendLine(it) }
+                }
             }
         }
     }

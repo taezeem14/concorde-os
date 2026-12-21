@@ -84,15 +84,8 @@ void tawcroot_supervisor_init(const struct tawcroot_supervisor_args *args)
 	}
 
 	/* (2.5) Legacy seccomp / kernel compatibility probe (Android 9 API 28
-	 * and pre-4.11 kernels) BEFORE usercopy_init invokes process_vm_readv. */
+	 * and pre-4.11 kernels) BEFORE dispatch/handler setup. */
 	tawc_compat_init(args->store_host_path);
-
-	/* (3) usercopy probe (process_vm_readv via the stub). */
-	long up = tawc_usercopy_init();
-	if (up < 0) {
-		tawc_io_str("tawcroot: usercopy probe failed\n");
-		tawc_exit_group(92);
-	}
 
 	tawcroot_stats_mark(TAWCROOT_PHASE_SV_ROOT);
 
@@ -171,6 +164,16 @@ void tawcroot_supervisor_init(const struct tawcroot_supervisor_args *args)
 		uint64_t empty = 0;
 		(void)TAWC_RAW(TAWC_SYS_rt_sigprocmask, 2 /*SIG_SETMASK*/,
 		               (long)&empty, 0, 8, 0, 0);
+	}
+
+	/* (8.5) usercopy probe (process_vm_{read,write}v with pipe2 fallback).
+	 * Runs AFTER the SIGSYS handler and empty signal mask are live so an
+	 * inherited host seccomp filter trapping process_vm_* cleanly returns
+	 * -ENOSYS via our handler instead of terminating with SIGSYS. */
+	long up = tawc_usercopy_init();
+	if (up < 0) {
+		tawc_io_str("tawcroot: usercopy probe failed\n");
+		tawc_exit_group(92);
 	}
 
 	/* (9) Stash /proc/self/exe (libtawcroot's host path) so the

@@ -297,6 +297,9 @@ static void patch(struct fp_site *s, uintptr_t site, long nr)
 
 void tawcroot_fastpath_note(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
+	/* Disable live .text RWX patching and MAP_FIXED_NOREPLACE probing on
+	 * legacy Android 9 / Linux < 4.17 kernels. */
+	if (tawc_legacy_seccomp) return;
 	if (!eligible(args->nr)) return;
 	uintptr_t site = tawcroot_arch_resume_pc(uc) - 4;
 	struct fp_site *s = site_slot(site);

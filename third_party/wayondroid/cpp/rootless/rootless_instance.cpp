@@ -244,6 +244,28 @@ std::string tail_file(const std::string& path, size_t lines, size_t max_bytes = 
     return out;
 }
 
+// Last meaningful diagnostic line from init.log or /dev/kmsg for error banners.
+std::string last_init_clue(const Layout& layout) {
+    for (const std::string& path : {layout.logs + "/init.log", layout.rootfs + "/dev/kmsg"}) {
+        const std::string tail = tail_file(path, 12);
+        auto lines = split_lines(tail);
+        for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
+            std::string s = *it;
+            for (char& c : s) {
+                if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+            }
+            while (!s.empty() && s.back() == ' ') s.pop_back();
+            size_t start = 0;
+            while (start < s.size() && s[start] == ' ') ++start;
+            if (start > 0) s.erase(0, start);
+            if (s.empty() || s.rfind("--- init exited:", 0) == 0) continue;
+            if (s.size() > 160) s.resize(160);
+            return s;
+        }
+    }
+    return "";
+}
+
 } // namespace
 
 const char* state_name(Instance::State s) { return kStateNames[(int)s]; }
@@ -426,7 +448,10 @@ void Instance::poll() {
     }
     if (exited(keeper_pid_, &code)) {
         keeper_pid_ = -1;
-        return fail("Android stopped (init exited with " + std::to_string(code) + ")");
+        const std::string clue = last_init_clue(layout_);
+        std::string msg = "Android stopped (init exited with " + std::to_string(code) + ")";
+        if (!clue.empty()) msg += ": " + clue;
+        return fail(msg);
     }
     if (exited(binderd_pid_, &code)) {
         binderd_pid_ = -1;

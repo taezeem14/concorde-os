@@ -145,7 +145,10 @@ static long map_table(int create)
  * view (its fd table is a copy) until exec gives it its own. */
 static int own_view(void)
 {
-    if (!g_owner) return 0;
+    /* Kernels < 4.14 (e.g. Linux 4.4 on Android 9) lack MADV_WIPEONFORK,
+     * leaving g_owner NULL. Treat the process as owning its view (matching
+     * binder.c:own_tables) so mount mirroring and unshare(CLONE_NEWNS) work. */
+    if (!g_owner) return 1;
     long pid = TAWC_RAW(TAWC_SYS_getpid, 0, 0, 0, 0, 0, 0);
     if (!*g_owner) *g_owner = pid;
     return *g_owner == pid;

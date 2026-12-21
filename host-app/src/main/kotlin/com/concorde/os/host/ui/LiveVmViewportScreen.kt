@@ -282,10 +282,12 @@ fun LiveVmViewportScreen(
                         textAlign = TextAlign.Center,
                     )
                     Text(
-                        text = if (vm != null) {
-                            "Container is stopped (${vm.resolutionWidth}x${vm.resolutionHeight} • ${vm.fpsCap}Hz). Boot to attach live guest SurfaceView."
-                        } else {
-                            "Return to Control Deck to provision a ConcordeOS 16 VM."
+                        text = when {
+                            vm == null -> "Return to Control Deck to provision a ConcordeOS 16 VM."
+                            vm.state.equals("ERROR", ignoreCase = true) ->
+                                "Container stopped with an error (${vm.resolutionWidth}x${vm.resolutionHeight} • ${vm.fpsCap}Hz). Inspect guest logs or retry Boot."
+                            else ->
+                                "Container is stopped (${vm.resolutionWidth}x${vm.resolutionHeight} • ${vm.fpsCap}Hz). Boot to attach live guest SurfaceView."
                         },
                         style = OxygenTheme.typography.bodyMedium,
                         color = Color(0xFFA2A2AE),
@@ -324,6 +326,43 @@ fun LiveVmViewportScreen(
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis,
                                 )
+                            }
+                        }
+
+                        if (vm != null && isWayondroid) {
+                            val logsInteraction = remember { MutableInteractionSource() }
+                            Surface(
+                                modifier = Modifier
+                                    .heightIn(min = 46.dp)
+                                    .oxygenPressScale(logsInteraction)
+                                    .clip(CircleShape)
+                                    .clickable(
+                                        interactionSource = logsInteraction,
+                                        indication = null,
+                                        onClick = { showDiagDialog = true },
+                                    ),
+                                color = OxygenTheme.colors.oxygenBlue.copy(alpha = 0.24f),
+                                shape = CircleShape,
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.BugReport,
+                                        contentDescription = null,
+                                        tint = OxygenTheme.colors.oxygenBlue,
+                                        modifier = Modifier.size(16.dp),
+                                    )
+                                    Text(
+                                        text = "View Guest Logs",
+                                        style = OxygenTheme.typography.labelLarge,
+                                        color = Color.White,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
                             }
                         }
 

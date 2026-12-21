@@ -12,6 +12,7 @@
 #include "mounts.h"
 #include "errno_neg.h"
 #include "exec_state.h"
+#include "handler.h"
 #include "identity.h"
 #include "io.h"
 #include "loader_elf.h"
@@ -472,6 +473,9 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
 	tawcroot_proctitle_apply(args->guest_path, eff_argc, eff_argv);
 	tawcroot_stats_guest_entering();
 	tawcroot_guest_start_stack = so.sp;
+#ifndef TAWCROOT_TESTHOST
+	tawcroot_install_segv_diag();
+#endif
 	tawc_loader_jump(so.sp, entry);
 }
 
