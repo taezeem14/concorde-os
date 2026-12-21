@@ -98,6 +98,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.concorde.os.design.components.FluidCloudPill
 import com.concorde.os.design.glass.OxygenGlassSurface
 import com.concorde.os.design.motion.fluidCloudSpring
@@ -122,13 +123,15 @@ fun LiveVmViewportScreen(
     viewModel: ConcordeHostViewModel,
     vm: VmInstanceEntity?,
     fluidCloud: FluidCloudSnapshot,
-    telemetry: TrinityTelemetryEvent?,
     fpsHudVisible: Boolean,
     smartSidebarOpen: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     val clipboardManager = LocalClipboardManager.current
+    val liveTelemetry by viewModel.liveTelemetry.collectAsStateWithLifecycle()
+    val wayondroidVmIds by viewModel.wayondroidVmIds.collectAsStateWithLifecycle()
+    val telemetry = vm?.let { liveTelemetry[it.id] }
     var controlsExpanded by remember { mutableStateOf(false) }
     var surfaceViewRef by remember { mutableStateOf<SurfaceView?>(null) }
     var showDiagDialog by remember { mutableStateOf(false) }
@@ -136,9 +139,7 @@ fun LiveVmViewportScreen(
     var diagLoading by remember { mutableStateOf(false) }
     var diagRefreshKey by remember { mutableIntStateOf(0) }
     var wayondroidFrameReady by remember(vm?.id) { mutableStateOf(false) }
-    val isWayondroid = remember(vm?.id, vm?.romVersion, vm?.installedRootfsPath) {
-        vm != null && viewModel.isWayondroidVm(vm)
-    }
+    val isWayondroid = vm != null && wayondroidVmIds.contains(vm.id)
 
     LaunchedEffect(showDiagDialog, vm?.id, diagRefreshKey) {
         val target = vm
@@ -204,7 +205,7 @@ fun LiveVmViewportScreen(
                                 color = OxygenTheme.colors.oxygenBlue,
                             )
                             Text(
-                                text = "Starting Android 13 (Wayondroid)…",
+                                text = "Starting Android Container (Wayondroid)…",
                                 style = OxygenTheme.typography.titleSmall,
                                 color = Color(0xFFF5F5F7),
                             )

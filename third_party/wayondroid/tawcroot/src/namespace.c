@@ -514,7 +514,9 @@ static long unshare_namespace(const tawcroot_syscall_args *a, ucontext_t *uc)
     if (flags & ~(CLONE_NEWUSER | CLONE_NEWNET | CLONE_FS | (init ? CLONE_NEWNS : 0)))
         return init ? TAWC_EPERM : TAWC_EINVAL;
     if (flags & CLONE_NEWNS) flags |= CLONE_FS;
-    long result = (flags & CLONE_FS) ? TAWC_RAW(TAWC_SYS_unshare, CLONE_FS, 0, 0, 0, 0, 0) : 0;
+    long result = (flags & CLONE_FS)
+        ? (tawc_legacy_seccomp ? 0 : TAWC_RAW(TAWC_SYS_unshare, CLONE_FS, 0, 0, 0, 0, 0))
+        : 0;
     if (!result && (flags & CLONE_FS)) tawcroot_fs_detach();
     if (!result && (flags & CLONE_NEWNS)) result = tawcroot_mounts_unshare();
     if (!result && (flags & CLONE_NEWUSER)) result = new_user();

@@ -73,8 +73,7 @@ static long xunlinkat(int dirfd, const char *name)
 static long xrename(int ofd, const char *o, int nfd, const char *n,
 		    unsigned int flags)
 {
-	return TAWC_RAW(TAWC_SYS_renameat2, ofd, (long)o, nfd, (long)n,
-			flags, 0);
+	return tawc_renameat2_safe(ofd, o, nfd, n, flags);
 }
 
 static long xsymlink(const char *target, int dirfd, const char *name)

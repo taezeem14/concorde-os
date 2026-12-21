@@ -118,7 +118,9 @@ static long handle_set_robust_list(const tawcroot_syscall_args *args, ucontext_t
 {
 	(void)uc;
 	if (args->b != 3 * (long)sizeof(uintptr_t)) return TAWC_EINVAL;
-	long result = TAWC_RAW(TAWC_SYS_set_robust_list, args->a, args->b, 0, 0, 0, 0);
+	long result = tawc_legacy_seccomp
+		? TAWC_ENOSYS
+		: TAWC_RAW(TAWC_SYS_set_robust_list, args->a, args->b, 0, 0, 0, 0);
 	if (result != TAWC_ENOSYS) return result;
 	uint64_t owner = robust_owner();
 	/* A registration overwrites any previous registration for this thread,
@@ -149,7 +151,9 @@ static long handle_set_robust_list(const tawcroot_syscall_args *args, ucontext_t
 static long handle_get_robust_list(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
-	long result = TAWC_RAW(TAWC_SYS_get_robust_list, args->a, args->b, args->c, 0, 0, 0);
+	long result = tawc_legacy_seccomp
+		? TAWC_ENOSYS
+		: TAWC_RAW(TAWC_SYS_get_robust_list, args->a, args->b, args->c, 0, 0, 0);
 	if (result != TAWC_ENOSYS) return result;
 	uint64_t owner = robust_owner();
 	if ((int)args->a && (uint32_t)args->a != (uint32_t)owner) return TAWC_EPERM;

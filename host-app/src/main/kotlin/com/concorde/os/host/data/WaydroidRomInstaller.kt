@@ -123,6 +123,39 @@ class WaydroidRomInstaller(
         }
     }
 
+    /**
+     * Downloads and installs the official Waydroid `MAINLINE` `vendor.img` into [vmDir],
+     * providing `hwcomposer.waydroid`, audio HAL, and gralloc HAL for standalone Android 13–16 GSIs
+     * that only ship `system.img`.
+     */
+    suspend fun ensureMainlineVendor(
+        vmDir: File,
+        cacheDir: File,
+        onProgress: (stage: String, progress: Float?) -> Unit,
+    ) = withContext(Dispatchers.IO) {
+        vmDir.mkdirs()
+        cacheDir.mkdirs()
+        val vendorDst = File(vmDir, "vendor.img")
+        onProgress("Fetching Waydroid MAINLINE vendor metadata…", 0.72f)
+        val vendorMeta = fetchLatestOtaEntry(WAYDROID_VENDOR_OTA_URL)
+        val venZip = File(cacheDir, "waydroid-vendor-mainline.zip")
+        try {
+            downloadAndVerify(
+                artifact = vendorMeta,
+                target = venZip,
+                label = "Downloading Waydroid MAINLINE vendor.img",
+                startFrac = 0.74f,
+                endFrac = 0.92f,
+                onProgress = onProgress,
+            )
+            onProgress("Extracting vendor.img…", 0.94f)
+            extractImageFromZip(venZip, "vendor.img", vendorDst)
+            File(vmDir, "rootless/rootfs.stamp").delete()
+        } finally {
+            venZip.delete()
+        }
+    }
+
     suspend fun importVromStream(
         inputStreamProvider: () -> InputStream,
         vmDir: File,

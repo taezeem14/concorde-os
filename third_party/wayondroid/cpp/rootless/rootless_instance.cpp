@@ -16,6 +16,9 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 extern char** environ;
 
@@ -326,10 +329,14 @@ bool Instance::launch_services(std::string* error) {
 
 static std::vector<std::string> binds(const Layout& l) {
     std::vector<std::string> out;
-    for (const auto& b : std::vector<std::string>{
-             l.binderfs + ":/dev/binderfs", l.data + ":/data", "/proc:/proc", "/sys:/sys", "/dev/null:/dev/null",
-             "/dev/zero:/dev/zero", "/dev/random:/dev/random", "/dev/urandom:/dev/urandom", "/dev/ptmx:/dev/ptmx",
-             "/dev/pts:/dev/pts", l.run + ":/run/user/1000"}) {
+    std::vector<std::string> specs{
+        l.binderfs + ":/dev/binderfs", l.data + ":/data", "/proc:/proc", "/sys:/sys", "/dev/null:/dev/null",
+        "/dev/zero:/dev/zero", "/dev/random:/dev/random", "/dev/urandom:/dev/urandom", "/dev/ptmx:/dev/ptmx",
+        "/dev/pts:/dev/pts", l.run + ":/run/user/1000"};
+    if (path_exists("/dev/ashmem")) {
+        specs.push_back("/dev/ashmem:/dev/ashmem");
+    }
+    for (const auto& b : specs) {
         out.push_back("-b");
         out.push_back(b);
     }
@@ -608,6 +615,13 @@ bool Instance::send_input(const std::string& line) {
 
 std::string Instance::diagnostics() const {
     std::string out = std::string("Engine: rootless (tawcroot)\nState: ") + state_name(state_) + (booted_ ? ", booted" : "") + "\n";
+#ifdef __ANDROID__
+    char sdk_buf[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.build.version.sdk", sdk_buf) > 0) {
+        out += std::string("Host SDK: ") + sdk_buf + (path_exists(layout_.store + "/legacy_seccomp") ? " (legacy_seccomp)" : "") + "\n";
+    }
+#endif
+    out += std::string("GPU: ") + (cfg_.gpu ? "gfxstream (Vulkan)" : "software (ANGLE/lavapipe)") + "\n";
     if (!error_.empty()) out += "Error: " + error_ + "\n";
     out += "Instance: " + layout_.work + "\n";
     const std::pair<const char*, size_t> logs[] = {

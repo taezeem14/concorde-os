@@ -337,21 +337,8 @@ fun FluidCloudPill(
     val shape = RoundedCornerShape(cornerRadius)
     val safeProgress = progress?.takeIf { it.isFinite() }?.coerceIn(0f, 1f)
 
-    val pulseAlpha = if (livePulse && !expanded) {
-        val pulseTransition = rememberInfiniteTransition(label = "FluidCloudLiveDot")
-        val animatedAlpha by pulseTransition.animateFloat(
-            initialValue = 0.45f,
-            targetValue = 1.0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 950, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "FluidCloudPulseAlpha",
-        )
-        animatedAlpha
-    } else {
-        1f
-    }
+    // Keep Fluid Cloud crisp and battery/frame-friendly without spinning an infinite 60fps loop.
+    val pulseAlpha = 1f
 
     val pillFill = if (OxygenTheme.colors.isDark) {
         Color(0xE6101014)

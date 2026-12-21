@@ -68,8 +68,17 @@ static inline long tawc_lseek(int fd, long off, int whence)
 static inline long tawc_fcntl(int fd, int op, long arg)
 { return TAWC_RAW(TAWC_SYS_fcntl, fd, op, arg, 0, 0, 0); }
 
-static inline long tawc_memfd_create(const char *name, unsigned int flags)
-{ return TAWC_RAW(TAWC_SYS_memfd_create, (long)name, flags, 0, 0, 0, 0); }
+/* Android 9 (API 28) / older-kernel compatibility state (src/compat.c).
+ * When tawc_legacy_seccomp is set, host Zygote seccomp blocks process_vm_*,
+ * memfd_create, renameat2, statx, unshare, and robust_list syscalls. */
+extern int tawc_legacy_seccomp;
+extern int tawc_no_statx;
+extern int tawcroot_tmp_dirfd;
+
+void tawc_compat_init(const char *store_host_path);
+long tawc_memfd_create(const char *name, unsigned int flags);
+long tawc_renameat2_safe(int ofd, const char *o, int nfd, const char *n,
+			 unsigned int flags);
 
 static inline long tawc_execveat(int dirfd, const char *path,
 				 char *const argv[], char *const envp[],

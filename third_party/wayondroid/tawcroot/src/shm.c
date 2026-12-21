@@ -645,6 +645,7 @@ long tawcroot_shm_statx_name(const char *name, struct statx *out,
 	shm_unlock();
 	if (fd < 0) return TAWC_ENOENT;
 
+	if (tawc_legacy_seccomp || tawc_no_statx) return TAWC_ENOSYS;
 	zero_statx(out);
 	long rv = TAWC_RAW(TAWC_SYS_statx, fd, (long)"",
 			   AT_EMPTY_PATH, mask, (long)out, 0);

@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   build-rom:
-    name: Build 5 OxygenOS 16 Suite APKs & Repack ARM64 GSI
+    name: Repack ARM64 GSI with Native Runtime
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -87,16 +87,11 @@ jobs:
         with:
           validate-wrappers: false
 
-      - name: Compile all 5 ConcordeOS System Suite APKs & native W^X concorde-sud
+      - name: Compile native W^X concorde-sud
         run: |
           chmod +x gradlew
           set -o pipefail
           if ! ./gradlew \
-            :rom-apps:concorde-launcher:assembleDebug \
-            :rom-apps:concorde-systemui:assembleDebug \
-            :rom-apps:concorde-settings:assembleDebug \
-            :rom-apps:concorde-superuser:assembleDebug \
-            :rom-apps:concorde-terminal:assembleDebug \
             :native-engine:assembleDebug \
             --stacktrace 2>&1 | tee /tmp/gradle-rom-apks.log; then
             python3 - <<'PY'
@@ -113,16 +108,7 @@ jobs:
           PY
             exit 1
           fi
-
-      - name: Stage compiled APKs into rom-builder/apks/
-        run: |
           mkdir -p rom-builder/apks
-          cp "$(find rom-apps/concorde-launcher/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeLauncher.apk
-          cp "$(find rom-apps/concorde-systemui/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeSystemUI.apk
-          cp "$(find rom-apps/concorde-settings/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeSettings.apk
-          cp "$(find rom-apps/concorde-superuser/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeSuperuser.apk
-          cp "$(find rom-apps/concorde-terminal/build/outputs/apk/debug -name '*.apk' | head -n 1)" rom-builder/apks/ConcordeTerminal.apk
-          ls -lh rom-builder/apks/
 
       - name: Set up Python 3.12 and Linux GSI patching tools
         uses: actions/setup-python@v5
@@ -177,7 +163,7 @@ jobs:
           ls -lh dist/rom/
           cat dist/rom/rom-manifest.json
 
-      - name: Upload ROM & Suite APK artifacts
+      - name: Upload ROM artifacts
         uses: actions/upload-artifact@v4
         with:
           name: concorde-os-rom-${{ steps.meta.outputs.version }}
@@ -185,7 +171,6 @@ jobs:
             dist/rom/*.tar.zst
             dist/rom/SHA256SUMS.txt
             dist/rom/rom-manifest.json
-            rom-builder/apks/*.apk
           retention-days: 30
 
       - name: Publish GitHub Release for live ARM64 GSI builds
@@ -199,4 +184,3 @@ jobs:
             dist/rom/*.tar.zst
             dist/rom/SHA256SUMS.txt
             dist/rom/rom-manifest.json
-            rom-builder/apks/*.apk

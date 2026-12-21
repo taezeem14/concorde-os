@@ -35,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.BugReport
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
@@ -75,6 +76,7 @@ import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.concorde.os.design.components.AnimatedRedOneCounter
 import com.concorde.os.design.components.OxygenGroupedCard
 import com.concorde.os.design.components.OxygenHairlineDivider
@@ -114,6 +116,9 @@ fun InstanceSettingsScreen(
 ) {
     val topPadding = if (hasFluidPill) 64.dp else 14.dp
     val isDark = OxygenTheme.colors.isDark
+    val gpuEnabledByVm by viewModel.gpuEnabledByVm.collectAsStateWithLifecycle()
+    val gpuPackaged by viewModel.gpuPackaged.collectAsStateWithLifecycle()
+    val gpuHostSupported = remember { viewModel.isGpuHostSupported }
     val clipboardManager = LocalClipboardManager.current
     var showBuildPropPreview by remember { mutableStateOf(false) }
     var buildPropCopied by remember { mutableStateOf(false) }
@@ -555,6 +560,37 @@ fun InstanceSettingsScreen(
                                 ),
                             )
                         }
+
+                        OxygenHairlineDivider()
+
+                        val gpuAvailable = gpuPackaged && gpuHostSupported
+                        val gpuOn = gpuEnabledByVm[selectedVm.id] ?: gpuAvailable
+                        OxygenSettingRow(
+                            title = "Hardware GPU Acceleration (gfxstream)",
+                            subtitle = when {
+                                !gpuHostSupported -> "Requires Android 10+ (API 29+) for ASurfaceControl GPU output; using ANGLE/lavapipe"
+                                !gpuPackaged -> "GPU stack binaries not packaged in this build; using software ANGLE"
+                                gpuOn -> "Vulkan pass-through via vine_kumquat + zero-copy AHardwareBuffer"
+                                else -> "Disabled — using CPU ANGLE/lavapipe software renderer"
+                            },
+                            icon = Icons.Rounded.Bolt,
+                            iconBadgeColor = OxygenTheme.colors.oxygenBlue,
+                            checked = gpuOn && gpuAvailable,
+                            enabled = gpuAvailable,
+                            onCheckedChange = { enabled ->
+                                viewModel.setVmGpuEnabled(
+                                    vmId = selectedVm.id,
+                                    enabled = enabled,
+                                    message = if (vmLive) {
+                                        "GPU mode saved (${if (enabled) "gfxstream Vulkan" else "software"}) — restart VM to apply"
+                                    } else {
+                                        "GPU acceleration ${if (enabled) "enabled (Vulkan gfxstream)" else "disabled (software)"}"
+                                    },
+                                )
+                                if (vmLive) pendingRestartHint = true
+                            },
+                            switchActiveColor = OxygenTheme.colors.oxygenBlue,
+                        )
                     }
                 }
 

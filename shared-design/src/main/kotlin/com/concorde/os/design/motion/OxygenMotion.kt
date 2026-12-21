@@ -229,149 +229,21 @@ fun Modifier.oxygenSharedWindowTransition(
 }
 
 /**
- * OxygenOS 16 tactile vertical rubber-band overscroll modifier (density-independent [Dp] bound).
- *
- * Applies logarithmic stretch resistance when scrolling past top/bottom bounds and settles
- * back smoothly via [SilkySettleSpring].
+ * Lightweight overscroll hook retaining API compatibility while delegating to Android's native
+ * RenderThread stretch overscroll (zero per-pixel coroutine allocations on scroll).
  */
+@Suppress("UNUSED_PARAMETER")
 fun Modifier.oxygenRubberBandOverscroll(
     maxStretch: Dp = 48.dp,
-): Modifier = composed {
-    val maxStretchPx = with(LocalDensity.current) { maxStretch.toPx() }
-    oxygenRubberBandOverscrollImpl(maxStretchPx = maxStretchPx)
-}
+): Modifier = this
 
 /**
  * Pixel-bounded overload of [oxygenRubberBandOverscroll] retained for source compatibility.
  */
+@Suppress("UNUSED_PARAMETER")
 fun Modifier.oxygenRubberBandOverscroll(
     maxStretchPx: Float,
-): Modifier = composed {
-    oxygenRubberBandOverscrollImpl(maxStretchPx = maxStretchPx)
-}
-
-@Composable
-private fun Modifier.oxygenRubberBandOverscrollImpl(
-    maxStretchPx: Float,
-): Modifier {
-    val scope = rememberCoroutineScope()
-    val overscrollAnim = remember { Animatable(0f) }
-    var rawAccumulatedPx by remember { mutableFloatStateOf(0f) }
-    var snapJob by remember { mutableStateOf<Job?>(null) }
-    var settleJob by remember { mutableStateOf<Job?>(null) }
-    val safeMaxStretchPx = if (maxStretchPx.isFinite() && maxStretchPx > 0f) maxStretchPx else 0f
-    val maxRawPx = safeMaxStretchPx * 4f
-
-    DisposableEffect(safeMaxStretchPx) {
-        onDispose {
-            snapJob?.cancel()
-            snapJob = null
-            settleJob?.cancel()
-            settleJob = null
-            rawAccumulatedPx = 0f
-            scope.launch { overscrollAnim.snapTo(0f) }
-        }
-    }
-
-    if (safeMaxStretchPx <= 0f) {
-        return this
-    }
-
-    val connection = remember(safeMaxStretchPx) {
-        object : NestedScrollConnection {
-            override fun onPreScroll(available: Offset, source: NestedScrollSource): Offset {
-                if (source != NestedScrollSource.UserInput || rawAccumulatedPx == 0f || !available.y.isFinite()) {
-                    return Offset.Zero
-                }
-                // Consume scroll moving back toward rest before forwarding to child list
-                val opposing = (rawAccumulatedPx > 0f && available.y < 0f) ||
-                    (rawAccumulatedPx < 0f && available.y > 0f)
-                if (!opposing) return Offset.Zero
-
-                snapJob?.cancel()
-                settleJob?.cancel()
-                val previousRaw = rawAccumulatedPx
-                val updatedRaw = if (abs(available.y) >= abs(previousRaw)) {
-                    0f
-                } else {
-                    (previousRaw + available.y).coerceIn(-maxRawPx, maxRawPx)
-                }
-                val consumedY = updatedRaw - previousRaw
-                rawAccumulatedPx = updatedRaw
-                val mapped = OxygenMotion.computeRubberBandDisplacement(updatedRaw, safeMaxStretchPx)
-                snapJob = scope.launch { overscrollAnim.snapTo(mapped) }
-                return Offset(0f, consumedY)
-            }
-
-            override fun onPostScroll(
-                consumed: Offset,
-                available: Offset,
-                source: NestedScrollSource,
-            ): Offset {
-                if (source != NestedScrollSource.UserInput || available.y == 0f || !available.y.isFinite()) {
-                    return Offset.Zero
-                }
-                snapJob?.cancel()
-                settleJob?.cancel()
-                rawAccumulatedPx = (rawAccumulatedPx + available.y * 0.85f).coerceIn(-maxRawPx, maxRawPx)
-                val mapped = OxygenMotion.computeRubberBandDisplacement(rawAccumulatedPx, safeMaxStretchPx)
-                snapJob = scope.launch { overscrollAnim.snapTo(mapped) }
-                return Offset(0f, available.y)
-            }
-
-            override suspend fun onPreFling(available: Velocity): Velocity {
-                if (rawAccumulatedPx != 0f || abs(overscrollAnim.value) > 0.5f) {
-                    snapJob?.cancel()
-                    settleJob?.cancel()
-                    rawAccumulatedPx = 0f
-                    settleJob = scope.launch {
-                        overscrollAnim.animateTo(
-                            targetValue = 0f,
-                            animationSpec = SilkySettleSpring,
-                            initialVelocity = 0f,
-                        )
-                    }
-                }
-                return Velocity.Zero
-            }
-
-            override suspend fun onPostFling(consumed: Velocity, available: Velocity): Velocity {
-                snapJob?.cancel()
-                settleJob?.cancel()
-                val safeAvailY = if (available.y.isFinite()) available.y else 0f
-                val flingKick = if (rawAccumulatedPx == 0f && abs(overscrollAnim.value) < 0.5f && abs(safeAvailY) > 350f) {
-                    (safeAvailY * 0.04f).coerceIn(-safeMaxStretchPx * 0.55f, safeMaxStretchPx * 0.55f)
-                } else {
-                    0f
-                }
-                rawAccumulatedPx = 0f
-                settleJob = scope.launch {
-                    if (flingKick != 0f) {
-                        overscrollAnim.animateTo(
-                            targetValue = flingKick,
-                            animationSpec = SnappyLaunchSpring,
-                        )
-                    }
-                    overscrollAnim.animateTo(
-                        targetValue = 0f,
-                        animationSpec = SilkySettleSpring,
-                        initialVelocity = 0f,
-                    )
-                }
-                return Velocity.Zero
-            }
-        }
-    }
-
-    return this
-        .nestedScroll(connection)
-        .graphicsLayer {
-            val rawOffset = overscrollAnim.value
-            val offset = if (rawOffset.isFinite()) rawOffset else 0f
-            translationY = offset
-            scaleY = 1f + (abs(offset) / (safeMaxStretchPx * 20f))
-        }
-}
+): Modifier = this
 
 /**
  * OxygenOS 16 **"Ring"** refractive glass fingerprint / unlock shockwave composable.
@@ -682,71 +554,23 @@ fun Modifier.oxygenPressScale(
 }
 
 /**
- * Silky staggered entrance animation (rise + fade + subtle scale settle) for OxygenOS 16 cards,
- * Bento spec tiles, and Settings groups. Runs once per key and settles via [SilkySettleSpring].
+ * Instant-settle card hook kept for source compatibility without LazyColumn scroll pop-in lag.
  */
+@Suppress("UNUSED_PARAMETER")
 fun Modifier.oxygenEntranceReveal(
     index: Int = 0,
     staggerMs: Long = 45L,
     riseDp: Dp = 18.dp,
     initialScale: Float = 0.96f,
     replayKey: Any? = Unit,
-): Modifier = composed {
-    val progress = remember(replayKey) { Animatable(0f) }
-    val risePx = with(LocalDensity.current) { riseDp.toPx() }
-    LaunchedEffect(replayKey) {
-        if (index > 0 && staggerMs > 0L) {
-            delay((index.coerceAtMost(10) * staggerMs))
-        }
-        progress.animateTo(
-            targetValue = 1f,
-            animationSpec = SilkySettleSpring,
-        )
-    }
-    this.graphicsLayer {
-        val p = progress.value.coerceIn(0f, 1.05f)
-        alpha = p.coerceIn(0f, 1f)
-        translationY = (1f - p) * risePx
-        val s = initialScale + (1f - initialScale) * p.coerceIn(0f, 1f)
-        scaleX = s
-        scaleY = s
-    }
-}
+): Modifier = this
 
 /**
- * Luminous diagonal specular shimmer sweep matching OxygenOS Software Update / Fluid Cloud
- * active status banners. Zero infinite animation allocation when [enabled] is `false`.
+ * No-op shimmer hook kept for source compatibility so idle cards never spin 60fps shader loops.
  */
+@Suppress("UNUSED_PARAMETER")
 fun Modifier.oxygenShimmer(
     enabled: Boolean = true,
     highlightColor: Color = Color.White.copy(alpha = 0.14f),
     durationMs: Int = 1800,
-): Modifier = composed {
-    if (!enabled) return@composed this
-    val transition = rememberInfiniteTransition(label = "OxygenShimmer")
-    val shift by transition.animateFloat(
-        initialValue = -0.6f,
-        targetValue = 1.6f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = durationMs, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart,
-        ),
-        label = "OxygenShimmerShift",
-    )
-    this.drawWithContent {
-        drawContent()
-        val w = size.width
-        val h = size.height
-        if (w > 0f && h > 0f) {
-            val startX = shift * w
-            val band = w * 0.42f
-            drawRect(
-                brush = Brush.linearGradient(
-                    colors = listOf(Color.Transparent, highlightColor, Color.Transparent),
-                    start = Offset(startX - band, 0f),
-                    end = Offset(startX + band, h),
-                ),
-            )
-        }
-    }
-}
+): Modifier = this

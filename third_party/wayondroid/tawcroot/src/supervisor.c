@@ -83,6 +83,10 @@ void tawcroot_supervisor_init(const struct tawcroot_supervisor_args *args)
 		tawcroot_rootfs_host_path_len = k;
 	}
 
+	/* (2.5) Legacy seccomp / kernel compatibility probe (Android 9 API 28
+	 * and pre-4.11 kernels) BEFORE usercopy_init invokes process_vm_readv. */
+	tawc_compat_init(args->store_host_path);
+
 	/* (3) usercopy probe (process_vm_readv via the stub). */
 	long up = tawc_usercopy_init();
 	if (up < 0) {

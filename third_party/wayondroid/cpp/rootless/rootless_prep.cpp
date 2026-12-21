@@ -1,20 +1,27 @@
 #include "rootless_prep.h"
 #include "ext4_extract.h"
+#include "../container/sparse_image.h"
 #include "../utils/vine_utils.h"
 
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <zlib.h>
+#ifdef __ANDROID__
+#include <sys/system_properties.h>
+#endif
 
 namespace vine::rootless {
 
 namespace {
 
-const char* const kStampVersion = "vine-rootfs 1";
+const char* const kStampVersion = "vine-rootfs 2";
 
 bool fail(std::string* error, const std::string& what) {
     if (error) *error = what;
@@ -28,12 +35,333 @@ bool fail_errno(std::string* error, const std::string& what) {
 // What the stamp records about the images a rootfs came from
 std::string image_stamp(const Layout& l) {
     std::string s = std::string(kStampVersion) + "\n";
-    for (const char* name : {"system.img", "vendor.img"}) {
+    for (const char* name : {"system.img", "vendor.img", "product.img", "system_ext.img", "odm.img"}) {
         struct stat st{};
         if (stat((l.instance + "/" + name).c_str(), &st) != 0) continue;
         s += std::string(name) + " " + std::to_string((long long)st.st_size) + " " + std::to_string((long long)st.st_mtime) + "\n";
     }
     return s;
+}
+
+uint16_t rd_le16(const uint8_t* p) { return (uint16_t)(p[0] | ((uint16_t)p[1] << 8)); }
+uint32_t rd_le32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+struct ZipEntryInfo {
+    uint16_t method = 0;
+    uint32_t comp_size = 0;
+    uint32_t uncomp_size = 0;
+    uint32_t local_off = 0;
+};
+
+// Finds `wanted` in a ZIP file's Central Directory.
+bool zip_find_entry(int fd, uint64_t fsize, const std::string& wanted, ZipEntryInfo* out) {
+    if (fsize < 22) return false;
+    const uint64_t search_len = fsize < 65557ULL ? fsize : 65557ULL;
+    std::vector<uint8_t> tail((size_t)search_len);
+    if (pread(fd, tail.data(), tail.size(), (off_t)(fsize - search_len)) != (ssize_t)tail.size()) return false;
+    int eocd = -1;
+    for (int i = (int)tail.size() - 22; i >= 0; --i) {
+        if (rd_le32(&tail[(size_t)i]) == 0x06054b50u) {
+            eocd = i;
+            break;
+        }
+    }
+    if (eocd < 0) return false;
+    const uint32_t cd_size = rd_le32(&tail[(size_t)eocd + 12]);
+    const uint32_t cd_off = rd_le32(&tail[(size_t)eocd + 16]);
+    if ((uint64_t)cd_off + cd_size > fsize || cd_size > 32u * 1024u * 1024u) return false;
+    std::vector<uint8_t> cd(cd_size);
+    if (pread(fd, cd.data(), cd.size(), (off_t)cd_off) != (ssize_t)cd.size()) return false;
+    size_t pos = 0;
+    while (pos + 46 <= cd.size()) {
+        if (rd_le32(&cd[pos]) != 0x02014b50u) break;
+        const uint16_t method = rd_le16(&cd[pos + 10]);
+        const uint32_t csz = rd_le32(&cd[pos + 20]);
+        const uint32_t usz = rd_le32(&cd[pos + 24]);
+        const uint16_t nlen = rd_le16(&cd[pos + 28]);
+        const uint16_t elen = rd_le16(&cd[pos + 30]);
+        const uint16_t clen = rd_le16(&cd[pos + 32]);
+        const uint32_t loff = rd_le32(&cd[pos + 42]);
+        if (pos + 46 + nlen + elen + clen > cd.size()) break;
+        const std::string name(reinterpret_cast<const char*>(&cd[pos + 46]), nlen);
+        if (name == wanted) {
+            out->method = method;
+            out->comp_size = csz;
+            out->uncomp_size = usz;
+            out->local_off = loff;
+            return true;
+        }
+        pos += 46 + nlen + elen + clen;
+    }
+    return false;
+}
+
+bool zip_extract_entry_to_fd(int zfd, uint64_t fsize, const ZipEntryInfo& e, int out_fd) {
+    uint8_t lhdr[30];
+    if ((uint64_t)e.local_off + 30 > fsize) return false;
+    if (pread(zfd, lhdr, 30, (off_t)e.local_off) != 30 || rd_le32(lhdr) != 0x04034b50u) return false;
+    const uint64_t data_off = (uint64_t)e.local_off + 30 + rd_le16(lhdr + 26) + rd_le16(lhdr + 28);
+    if (data_off + e.comp_size > fsize) return false;
+
+    std::vector<uint8_t> inbuf(65536);
+    if (e.method == 0) {
+        uint32_t left = e.comp_size;
+        uint64_t off = data_off;
+        while (left > 0) {
+            const size_t chunk = left < inbuf.size() ? left : inbuf.size();
+            const ssize_t n = pread(zfd, inbuf.data(), chunk, (off_t)off);
+            if (n <= 0) return false;
+            size_t wdone = 0;
+            while (wdone < (size_t)n) {
+                const ssize_t w = write(out_fd, inbuf.data() + wdone, (size_t)n - wdone);
+                if (w <= 0) return false;
+                wdone += (size_t)w;
+            }
+            off += (uint64_t)n;
+            left -= (uint32_t)n;
+        }
+        return true;
+    }
+    if (e.method != 8) return false;
+    z_stream zs{};
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+    std::vector<uint8_t> outbuf(65536);
+    uint32_t left = e.comp_size;
+    uint64_t off = data_off;
+    bool ok = true;
+    while (ok) {
+        if (zs.avail_in == 0 && left > 0) {
+            const size_t chunk = left < inbuf.size() ? left : inbuf.size();
+            const ssize_t n = pread(zfd, inbuf.data(), chunk, (off_t)off);
+            if (n <= 0) { ok = false; break; }
+            off += (uint64_t)n;
+            left -= (uint32_t)n;
+            zs.next_in = inbuf.data();
+            zs.avail_in = (uInt)n;
+        }
+        zs.next_out = outbuf.data();
+        zs.avail_out = (uInt)outbuf.size();
+        const int r = inflate(&zs, Z_NO_FLUSH);
+        const size_t have = outbuf.size() - zs.avail_out;
+        size_t wdone = 0;
+        while (wdone < have) {
+            const ssize_t w = write(out_fd, outbuf.data() + wdone, have - wdone);
+            if (w <= 0) { ok = false; break; }
+            wdone += (size_t)w;
+        }
+        if (r == Z_STREAM_END) break;
+        if (r != Z_OK) { ok = false; break; }
+    }
+    inflateEnd(&zs);
+    return ok;
+}
+
+bool zip_extract_entry_to_bytes(int zfd, uint64_t fsize, const ZipEntryInfo& e, std::string* out) {
+    if (e.uncomp_size > 1024u * 1024u) return false;
+    uint8_t lhdr[30];
+    if ((uint64_t)e.local_off + 30 > fsize) return false;
+    if (pread(zfd, lhdr, 30, (off_t)e.local_off) != 30 || rd_le32(lhdr) != 0x04034b50u) return false;
+    const uint64_t data_off = (uint64_t)e.local_off + 30 + rd_le16(lhdr + 26) + rd_le16(lhdr + 28);
+    if (data_off + e.comp_size > fsize) return false;
+    std::vector<uint8_t> comp(e.comp_size);
+    if (e.comp_size > 0 && pread(zfd, comp.data(), comp.size(), (off_t)data_off) != (ssize_t)comp.size()) return false;
+    if (e.method == 0) {
+        out->assign(reinterpret_cast<const char*>(comp.data()), comp.size());
+        return true;
+    }
+    if (e.method != 8) return false;
+    z_stream zs{};
+    if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) return false;
+    zs.next_in = comp.data();
+    zs.avail_in = (uInt)comp.size();
+    out->clear();
+    uint8_t buf[4096];
+    int r = Z_OK;
+    while (r == Z_OK) {
+        zs.next_out = buf;
+        zs.avail_out = sizeof(buf);
+        r = inflate(&zs, Z_NO_FLUSH);
+        out->append(reinterpret_cast<const char*>(buf), sizeof(buf) - zs.avail_out);
+    }
+    inflateEnd(&zs);
+    return r == Z_STREAM_END;
+}
+
+std::string parse_apex_name_from_json(const std::string& json_text) {
+    const size_t k = json_text.find("\"name\"");
+    if (k == std::string::npos) return "";
+    const size_t colon = json_text.find(':', k + 6);
+    if (colon == std::string::npos) return "";
+    const size_t q1 = json_text.find('"', colon + 1);
+    if (q1 == std::string::npos) return "";
+    const size_t q2 = json_text.find('"', q1 + 1);
+    if (q2 == std::string::npos || q2 <= q1 + 1) return "";
+    return json_text.substr(q1 + 1, q2 - q1 - 1);
+}
+
+std::string parse_apex_name_from_pb(const std::string& pb) {
+    // ApexManifest proto field 1 = string name (tag 0x0a, varint len, utf8 bytes)
+    size_t i = 0;
+    while (i < pb.size()) {
+        const uint8_t tag = (uint8_t)pb[i++];
+        const uint8_t field = tag >> 3;
+        const uint8_t wire = tag & 7;
+        if (wire == 2) {
+            uint64_t len = 0;
+            int shift = 0;
+            while (i < pb.size() && shift < 64) {
+                const uint8_t b = (uint8_t)pb[i++];
+                len |= (uint64_t)(b & 0x7fu) << shift;
+                if (!(b & 0x80u)) break;
+                shift += 7;
+            }
+            if (i + len > pb.size()) break;
+            if (field == 1 && len > 0 && len < 256) return pb.substr(i, (size_t)len);
+            i += (size_t)len;
+        } else if (wire == 0) {
+            while (i < pb.size() && ((uint8_t)pb[i++] & 0x80u)) {}
+        } else if (wire == 1) {
+            i += 8;
+        } else if (wire == 5) {
+            i += 4;
+        } else {
+            break;
+        }
+    }
+    return "";
+}
+
+bool valid_apex_pkg_name(const std::string& s) {
+    if (s.empty() || s.size() > 160 || s == "." || s == "..") return false;
+    for (char c : s) {
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+void unpack_single_apex_file(const std::string& apex_path, const std::string& fallback_name,
+                             const Layout& l, const std::string& owners) {
+    const int fd = open(apex_path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size < 22) { close(fd); return; }
+    const uint64_t fsize = (uint64_t)st.st_size;
+
+    ZipEntryInfo payload_e{};
+    if (!zip_find_entry(fd, fsize, "apex_payload.img", &payload_e)) {
+        close(fd);
+        return;
+    }
+
+    std::string pkg_name;
+    ZipEntryInfo mf_e{};
+    std::string mf_bytes;
+    if (zip_find_entry(fd, fsize, "apex_manifest.json", &mf_e) &&
+        zip_extract_entry_to_bytes(fd, fsize, mf_e, &mf_bytes)) {
+        pkg_name = parse_apex_name_from_json(mf_bytes);
+    }
+    if (pkg_name.empty() && zip_find_entry(fd, fsize, "apex_manifest.pb", &mf_e) &&
+        zip_extract_entry_to_bytes(fd, fsize, mf_e, &mf_bytes)) {
+        pkg_name = parse_apex_name_from_pb(mf_bytes);
+    }
+    if (!valid_apex_pkg_name(pkg_name)) pkg_name = fallback_name;
+    if (!valid_apex_pkg_name(pkg_name)) { close(fd); return; }
+
+    const std::string dst = l.rootfs + "/apex/" + pkg_name;
+    struct stat dst_st{};
+    if (lstat(dst.c_str(), &dst_st) == 0) { close(fd); return; }
+
+    const std::string tmp_img = l.work + "/.apex_payload.img";
+    unlink(tmp_img.c_str());
+    const int out_fd = open(tmp_img.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    if (out_fd < 0) { close(fd); return; }
+    const bool extracted = zip_extract_entry_to_fd(fd, fsize, payload_e, out_fd);
+    close(out_fd);
+    close(fd);
+
+    if (extracted && mkdirs(dst)) {
+        char err[256] = {};
+        if (vine_ext4_extract(tmp_img.c_str(), dst.c_str(), owners.c_str(), err, sizeof err) != 0) {
+            remove_recursive(dst);
+        }
+    }
+    unlink(tmp_img.c_str());
+}
+
+void unpack_packed_apexes(const Layout& l, const std::string& owners) {
+    mkdirs(l.rootfs + "/apex");
+    for (const char* dir : {"/system/apex", "/system/system_ext/apex", "/system/product/apex", "/vendor/apex"}) {
+        const std::string full_dir = l.rootfs + dir;
+        DIR* d = opendir(full_dir.c_str());
+        if (!d) continue;
+        std::vector<std::string> entries;
+        while (dirent* e = readdir(d)) {
+            const std::string n = e->d_name;
+            if (n != "." && n != "..") entries.push_back(n);
+        }
+        closedir(d);
+        for (const auto& n : entries) {
+            const std::string path = full_dir + "/" + n;
+            if (!is_regular_file(path)) continue;
+            if (n.size() > 6 && n.compare(n.size() - 6, 6, ".capex") == 0) {
+                const int cfd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+                if (cfd < 0) continue;
+                struct stat st{};
+                ZipEntryInfo orig_e{};
+                if (fstat(cfd, &st) == 0 && st.st_size >= 22 &&
+                    zip_find_entry(cfd, (uint64_t)st.st_size, "original_apex", &orig_e)) {
+                    const std::string tmp_apex = l.work + "/.capex_orig.apex";
+                    unlink(tmp_apex.c_str());
+                    const int ofd = open(tmp_apex.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+                    if (ofd >= 0) {
+                        const bool ok = zip_extract_entry_to_fd(cfd, (uint64_t)st.st_size, orig_e, ofd);
+                        close(ofd);
+                        if (ok) unpack_single_apex_file(tmp_apex, n.substr(0, n.size() - 6), l, owners);
+                    }
+                    unlink(tmp_apex.c_str());
+                }
+                close(cfd);
+            } else if (n.size() > 5 && n.compare(n.size() - 5, 5, ".apex") == 0) {
+                unpack_single_apex_file(path, n.substr(0, n.size() - 5), l, owners);
+            }
+        }
+    }
+}
+
+bool extract_partition_image(const Layout& l, const std::string& img_path, const std::string& label,
+                             const std::string& dst_dir, const std::string& owners, std::string* error) {
+    std::string raw_path = img_path;
+    std::string tmp_raw;
+    if (is_android_sparse_image(img_path)) {
+        tmp_raw = l.work + "/.unsparse_" + label;
+        unlink(tmp_raw.c_str());
+        std::string sparse_err;
+        if (!sparse_image_to_raw(img_path, tmp_raw, &sparse_err)) {
+            unlink(tmp_raw.c_str());
+            return fail(error, label + " (sparse): " + sparse_err);
+        }
+        raw_path = tmp_raw;
+    }
+    char err[512] = {};
+    const int rc = vine_ext4_extract(raw_path.c_str(), dst_dir.c_str(), owners.c_str(), err, sizeof err);
+    if (!tmp_raw.empty()) unlink(tmp_raw.c_str());
+    if (rc != 0) {
+        return fail(error, label + ": " + err);
+    }
+    return true;
+}
+
+std::string partition_target_dir(const std::string& rootfs, const std::string& top_name, const std::string& sys_subdir) {
+    struct stat st{};
+    const std::string top = rootfs + "/" + top_name;
+    if (lstat(top.c_str(), &st) == 0 && S_ISDIR(st.st_mode)) {
+        return top;
+    }
+    return rootfs + "/" + sys_subdir;
 }
 
 bool remove_if_exists(const std::string& path, std::string* error) {
@@ -157,6 +485,21 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
     return rc;
 }
 
+int host_android_sdk() {
+#ifdef __ANDROID__
+    char buf[PROP_VALUE_MAX] = {};
+    if (__system_property_get("ro.build.version.sdk", buf) > 0) {
+        return atoi(buf);
+    }
+#endif
+    return 0;
+}
+
+bool host_needs_legacy_seccomp() {
+    const int sdk = host_android_sdk();
+    return sdk > 0 && sdk < 29;
+}
+
 // What Waydroid's host writes with no GPU device: software GLES (ANGLE on
 // lavapipe) over memfd-backed gralloc buffers. With the GPU, ANGLE runs
 // on gfxstream-vk and gralloc hands out host ColorBuffers. gralloc "vine"
@@ -165,10 +508,11 @@ std::string rootless_rc(bool own_audio_hal, bool gpu, int ram_mb) {
 // driver, or its kumquat socket leaks into every fork and zygote's fd
 // check aborts.
 std::string waydroid_prop(int dpi, bool gpu) {
+    const bool use_ashmem = host_needs_legacy_seccomp() && path_exists("/dev/ashmem");
     return std::string(gpu ? "ro.hardware.gralloc=vine\n" : "ro.hardware.gralloc=default\n") +
            "ro.hardware.egl=angle\n" +
            (gpu ? "ro.hardware.vulkan=gfxstream\nro.vendor.vine.gpu=1\nro.zygote.disable_gl_preload=true\n" : "ro.hardware.vulkan=lvp\n") +
-           "sys.use_memfd=true\n"
+           (use_ashmem ? "sys.use_memfd=false\n" : "sys.use_memfd=true\n") +
            // Codec2 takes linear buffers from DMA-BUF heaps, which apps
            // can't open: gralloc blobs instead (ION | BUFFERQUEUE | BLOB)
            "debug.stagefright.c2-poolmask=851968\n"
@@ -396,41 +740,74 @@ bool extract_rootfs(const Layout& l, std::string* error) {
     if (!remove_if_exists(l.rootfs, error) || !remove_if_exists(l.store, error) || !remove_if_exists(l.data, error)) return false;
     if (!mkdirs_or_fail(l.rootfs, error) || !mkdirs_or_fail(l.store, error)) return false;
     const std::string owners = l.store + "/owners";
-    char err[512];
-    if (vine_ext4_extract((l.instance + "/system.img").c_str(), l.rootfs.c_str(), owners.c_str(), err, sizeof err) != 0) {
-        return fail(error, std::string("system.img: ") + err);
+    if (!extract_partition_image(l, l.instance + "/system.img", "system.img", l.rootfs, owners, error)) {
+        return false;
     }
     if (is_regular_file(l.instance + "/vendor.img")) {
         if (!mkdirs_or_fail(l.rootfs + "/vendor", error)) return false;
-        if (vine_ext4_extract((l.instance + "/vendor.img").c_str(), (l.rootfs + "/vendor").c_str(), owners.c_str(), err, sizeof err) != 0) {
-            return fail(error, std::string("vendor.img: ") + err);
+        if (!extract_partition_image(l, l.instance + "/vendor.img", "vendor.img", l.rootfs + "/vendor", owners, error)) {
+            return false;
         }
     }
-    if (!is_regular_file(l.rootfs + "/system/bin/init")) return fail(error, "system.img is not a system-as-root image (no /system/bin/init)");
+    if (is_regular_file(l.instance + "/product.img")) {
+        const std::string product_dir = partition_target_dir(l.rootfs, "product", "system/product");
+        if (!mkdirs_or_fail(product_dir, error)) return false;
+        if (!extract_partition_image(l, l.instance + "/product.img", "product.img", product_dir, owners, error)) {
+            return false;
+        }
+    }
+    if (is_regular_file(l.instance + "/system_ext.img")) {
+        const std::string ext_dir = partition_target_dir(l.rootfs, "system_ext", "system/system_ext");
+        if (!mkdirs_or_fail(ext_dir, error)) return false;
+        if (!extract_partition_image(l, l.instance + "/system_ext.img", "system_ext.img", ext_dir, owners, error)) {
+            return false;
+        }
+    }
+    if (is_regular_file(l.instance + "/odm.img")) {
+        if (!mkdirs_or_fail(l.rootfs + "/vendor/odm", error)) return false;
+        if (!extract_partition_image(l, l.instance + "/odm.img", "odm.img", l.rootfs + "/vendor/odm", owners, error)) {
+            return false;
+        }
+    }
+    // Unpack packed Android 14–16 .apex/.capex payloads into /apex/<pkg> (cached by rootfs.stamp)
+    unpack_packed_apexes(l, owners);
+    if (!is_regular_file(l.rootfs + "/system/bin/init") && !is_regular_file(l.rootfs + "/init")) {
+        return fail(error, "system.img is not a system-as-root image (no /system/bin/init)");
+    }
     return write_file_atomic(stamp_path, stamp) || fail(error, "could not write " + stamp_path);
 }
 
 bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string& R = l.rootfs;
+    if (!mkdirs_or_fail(R + "/apex", error) || !mkdirs_or_fail(R + "/vendor", error) || !mkdirs_or_fail(R + "/dev", error)) return false;
 
-    // Flattened APEXes, where /apex/<name> is expected
-    if (DIR* d = opendir((R + "/system/apex").c_str())) {
-        while (dirent* e = readdir(d)) {
-            const std::string n = e->d_name;
-            if (n == "." || n == "..") continue;
-            struct stat st{};
-            const std::string link = R + "/apex/" + n;
-            if (lstat(link.c_str(), &st) != 0 && symlink(("/system/apex/" + n).c_str(), link.c_str()) != 0) {
-                closedir(d);
-                return fail_errno(error, "symlink " + link);
+    // Flattened APEXes, where /apex/<name> is expected (skip packed .apex/.capex files handled in extract_rootfs)
+    for (const char* apex_src : {"/system/apex", "/system/system_ext/apex", "/system/product/apex", "/vendor/apex"}) {
+        if (DIR* d = opendir((R + apex_src).c_str())) {
+            while (dirent* e = readdir(d)) {
+                const std::string n = e->d_name;
+                if (n == "." || n == "..") continue;
+                if (!is_directory(R + apex_src + "/" + n)) continue;
+                struct stat st{};
+                const std::string link = R + "/apex/" + n;
+                if (lstat(link.c_str(), &st) != 0 && symlink((std::string(apex_src) + "/" + n).c_str(), link.c_str()) != 0) {
+                    closedir(d);
+                    return fail_errno(error, "symlink " + link);
+                }
             }
+            closedir(d);
         }
-        closedir(d);
     }
 
     if (!remove_if_exists(l.binderfs, error)) return false;
-    for (const auto& dir : {l.binderfs, l.data, l.run, l.logs, l.instance + "/shared"}) {
+    for (const auto& dir : {l.binderfs, l.data, l.run, l.logs, l.store + "/memfd_tmp", l.instance + "/shared"}) {
         if (!mkdirs_or_fail(dir, error)) return false;
+    }
+    const std::string legacy_sentinel = l.store + "/legacy_seccomp";
+    if (host_needs_legacy_seccomp()) {
+        if (!write_file(legacy_sentinel, "1\n")) return fail(error, "could not write " + legacy_sentinel);
+    } else {
+        unlink(legacy_sentinel.c_str());
     }
 
     // The previous boot's runtime state: the guest's /dev, tawcroot's
@@ -502,9 +879,12 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     const std::string product_init = R + "/system/product/etc/init";
     if (!mkdirs_or_fail(product_init, error) || !write_mode(product_init + "/vine-rootless.rc", rootless_rc(own_audio_hal, o.gpu, o.ram_mb), 0644, error)) return false;
     if (!write_mode(R + "/vendor/waydroid.prop", waydroid_prop(o.dpi, o.gpu), 0644, error)) return false;
-    if (o.gpu && (!copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
-                  !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error)))
-        return false;
+    if (o.gpu) {
+        if (!mkdirs_or_fail(hw, error) ||
+            !copy_mode(o.lib_dir + "/libvine_vk_gfxstream.so", hw + "/vulkan.gfxstream.so", 0644, error) ||
+            !copy_mode(o.lib_dir + "/libvine_gralloc.so", hw + "/gralloc.vine.so", 0644, error))
+            return false;
+    }
 
     // A first boot has no app ops recorded, and LineageOS 20's SystemUI
     // then crashes on getPackagesForOps() returning null. Seed one that

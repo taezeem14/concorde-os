@@ -8,6 +8,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.concorde.os.design.theme.FluxClockFontStyle
+import com.concorde.os.host.data.CuratedGuestApp
+import com.concorde.os.host.data.GuestAppInstallState
 import com.concorde.os.host.data.OtaDownloadState
 import com.concorde.os.host.data.SnapshotEntity
 import com.concorde.os.host.data.VmInstanceEntity
@@ -105,8 +107,26 @@ class ConcordeHostViewModel(
             initialValue = WaydroidInstallState.Idle,
         )
 
+    val guestAppState: StateFlow<GuestAppInstallState> = repository.guestAppState
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.WhileSubscribed(5_000L),
+            initialValue = GuestAppInstallState.Idle,
+        )
+
+    val guestAppCatalog: List<CuratedGuestApp>
+        get() = repository.guestAppCatalog
+
+    val enginePackaged: StateFlow<Boolean> = repository.enginePackaged
+    val gpuPackaged: StateFlow<Boolean> = repository.gpuPackaged
+    val wayondroidVmIds: StateFlow<Set<String>> = repository.wayondroidVmIds
+    val gpuEnabledByVm: StateFlow<Map<String, Boolean>> = repository.gpuEnabledByVm
+
     val isApi28Host: Boolean
         get() = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+
+    val isGpuHostSupported: Boolean
+        get() = repository.isGpuHostSupported()
 
     fun isWayondroidVm(vm: VmInstanceEntity): Boolean = repository.isWayondroidVm(vm)
 
@@ -318,6 +338,12 @@ class ConcordeHostViewModel(
         }
     }
 
+    fun setVmGpuEnabled(vmId: String, enabled: Boolean, message: String? = null) {
+        launchAction(successMessage = message) {
+            repository.setVmGpuEnabled(vmId, enabled)
+        }
+    }
+
     fun updateInstance(entity: VmInstanceEntity, message: String? = null) {
         launchAction(successMessage = message) {
             repository.updateInstance(entity)
@@ -487,12 +513,25 @@ class ConcordeHostViewModel(
     }
 
     fun importWaydroidVrom(displayName: String, inputStreamProvider: () -> InputStream) {
+        importUniversalRom(displayName, inputStreamProvider, autoPairWaydroidVendor = true)
+    }
+
+    fun importUniversalRom(
+        displayName: String,
+        inputStreamProvider: () -> InputStream,
+        autoPairWaydroidVendor: Boolean = true,
+    ) {
         val targetVmId = resolveActiveVm()?.id
         launchAction {
-            repository.importWaydroidVrom(displayName, inputStreamProvider, targetVmId = targetVmId)
+            repository.importUniversalRom(
+                displayName = displayName,
+                inputStreamProvider = inputStreamProvider,
+                autoPairWaydroidVendor = autoPairWaydroidVendor,
+                targetVmId = targetVmId,
+            )
             when (val st = repository.waydroidState.value) {
                 is WaydroidInstallState.Ready ->
-                    showToast("Imported ${st.version}", isError = false)
+                    showToast("Imported ${st.version} — boot from Control Deck", isError = false)
                 is WaydroidInstallState.Error ->
                     showToast(st.reason, isError = true)
                 else -> Unit
@@ -500,31 +539,52 @@ class ConcordeHostViewModel(
         }
     }
 
+    fun installCuratedGuestApp(app: CuratedGuestApp) {
+        val targetVmId = resolveActiveVm()?.id
+        launchAction {
+            repository.installCuratedGuestApp(app, targetVmId = targetVmId)
+            when (val st = repository.guestAppState.value) {
+                is GuestAppInstallState.Done -> showToast(st.message, isError = false)
+                is GuestAppInstallState.Error -> showToast(st.reason, isError = true)
+                else -> Unit
+            }
+        }
+    }
+
+    fun installLocalGuestApk(displayName: String, inputStreamProvider: () -> InputStream) {
+        val targetVmId = resolveActiveVm()?.id
+        launchAction {
+            repository.installLocalGuestApk(displayName, inputStreamProvider, targetVmId = targetVmId)
+            when (val st = repository.guestAppState.value) {
+                is GuestAppInstallState.Done -> showToast(st.message, isError = false)
+                is GuestAppInstallState.Error -> showToast(st.reason, isError = true)
+                else -> Unit
+            }
+        }
+    }
+
+    fun applyOxygenOsGuestPreset() {
+        val targetVmId = resolveActiveVm()?.id
+        launchAction {
+            repository.applyOxygenOsGuestPreset(targetVmId = targetVmId)
+            when (val st = repository.guestAppState.value) {
+                is GuestAppInstallState.Done -> showToast(st.message, isError = false)
+                is GuestAppInstallState.Error -> showToast(st.reason, isError = true)
+                else -> Unit
+            }
+        }
+    }
+
     fun cancelActiveWaydroidInstall() {
         repository.cancelActiveWaydroidInstall()
-        showToast("Waydroid installation cancelled", isError = false)
+        showToast("ROM installation cancelled", isError = false)
     }
 
     suspend fun fetchWayondroidDiagnostics(vmId: String): String =
         repository.fetchWayondroidDiagnostics(vmId)
 
     fun sideloadLocalArchive(displayName: String, inputStreamProvider: () -> InputStream) {
-        val lower = displayName.lowercase(Locale.US)
-        if (lower.endsWith(".vrom") || lower.endsWith(".zip")) {
-            importWaydroidVrom(displayName, inputStreamProvider)
-            return
-        }
-        val targetVmId = resolveActiveVm()?.id
-        launchAction {
-            repository.sideloadLocalArchive(displayName, inputStreamProvider, targetVmId = targetVmId)
-            when (val st = repository.otaState.value) {
-                is OtaDownloadState.Installed ->
-                    showToast("Sideloaded $displayName", isError = false)
-                is OtaDownloadState.Error ->
-                    showToast(st.reason, isError = true)
-                else -> Unit
-            }
-        }
+        importUniversalRom(displayName, inputStreamProvider, autoPairWaydroidVendor = true)
     }
 
     fun syncClipboardToGuest(vmId: String, text: String) {

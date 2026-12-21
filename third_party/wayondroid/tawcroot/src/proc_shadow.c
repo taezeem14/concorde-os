@@ -766,6 +766,17 @@ static int proc_dev_known;
 static void proc_dev_probe(void)
 {
 	if (proc_dev_known) return;
+	if (tawc_legacy_seccomp || tawc_no_statx) {
+		struct stat st;
+		if (TAWC_RAW(TAWC_SYS_fstatat, AT_FDCWD, (long)"/proc",
+			     (long)&st, 0, 0, 0) != 0)
+			return;
+		unsigned long d = (unsigned long)st.st_dev;
+		proc_dev_major_cache = (unsigned int)((d >> 8) & 0xfffu);
+		proc_dev_minor_cache = (unsigned int)((d & 0xffu) | ((d >> 12) & ~0xffu));
+		proc_dev_known = 1;
+		return;
+	}
 	struct statx sx;
 	memset(&sx, 0, sizeof sx);
 	if (TAWC_RAW(TAWC_SYS_statx, AT_FDCWD, (long)"/proc", 0,

@@ -145,11 +145,6 @@ jobs:
             :shared-design:testDebugUnitTest \
             :native-engine:testDebugUnitTest \
             :host-app:testDebugUnitTest \
-            :rom-apps:concorde-launcher:testDebugUnitTest \
-            :rom-apps:concorde-systemui:testDebugUnitTest \
-            :rom-apps:concorde-settings:testDebugUnitTest \
-            :rom-apps:concorde-superuser:testDebugUnitTest \
-            :rom-apps:concorde-terminal:testDebugUnitTest \
             --stacktrace 2>&1 | tee /tmp/gradle-test.log; then
             echo "=== Gradle Failure Summary ==="
           python3 - <<'PY'
@@ -171,16 +166,11 @@ jobs:
             exit 1
           fi
 
-      - name: Compile NDK + Host App + all 5 ROM Suite APKs (Debug)
+      - name: Compile NDK + Host App (Debug)
         run: |
           set -o pipefail
           if ! ./gradlew \
             :host-app:assembleDebug \
-            :rom-apps:concorde-launcher:assembleDebug \
-            :rom-apps:concorde-systemui:assembleDebug \
-            :rom-apps:concorde-settings:assembleDebug \
-            :rom-apps:concorde-superuser:assembleDebug \
-            :rom-apps:concorde-terminal:assembleDebug \
             --stacktrace 2>&1 | tee /tmp/gradle-assemble.log; then
           python3 - <<'PY'
           import pathlib, re

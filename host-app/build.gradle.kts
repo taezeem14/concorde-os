@@ -14,8 +14,12 @@ android {
         applicationId = "com.concorde.os.host"
         minSdk = libs.versions.minSdk.get().toInt()
         targetSdk = libs.versions.targetSdk.get().toInt()
-        versionCode = 1630
-        versionName = "16.3.0-mach1"
+        versionCode = 1640
+        versionName = "16.4.0-mach1"
+
+        ndk {
+            abiFilters += listOf("arm64-v8a", "x86_64")
+        }
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -42,7 +46,8 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro",
@@ -99,6 +104,7 @@ dependencies {
         }
     }
     implementation(libs.commons.compress)
+    implementation(libs.tukaani.xz)
     implementation(libs.bouncycastle.prov)
 
     debugImplementation(libs.androidx.compose.ui.tooling)

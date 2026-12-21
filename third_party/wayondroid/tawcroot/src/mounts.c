@@ -546,7 +546,7 @@ long tawcroot_mounts_umount(const char *gtarget, int flags)
         if (m->type[0] && !m->shared && !store_path(dead, "/mnt/.dead-")) {
             n = tawc_strlen(dead);
             (void)tawc_str_append_dec(dead, TAWCROOT_PATH_SCRATCH_SIZE, &n, m->id);
-            (void)TAWC_RAW(TAWC_SYS_renameat2, AT_FDCWD, (long)m->src, AT_FDCWD, (long)dead, 0, 0);
+            (void)tawc_renameat2_safe(AT_FDCWD, m->src, AT_FDCWD, dead, 0);
         }
         memset(m, 0, sizeof *m);
         bump();

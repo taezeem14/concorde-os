@@ -141,10 +141,13 @@ fun ControlDeckScreen(
     uiState: HostUiState,
     instances: List<VmInstanceEntity>,
     fluidCloud: FluidCloudSnapshot,
-    liveTelemetry: Map<String, TrinityTelemetryEvent>,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val liveTelemetry by viewModel.liveTelemetry.collectAsStateWithLifecycle()
+    val gpuEnabledByVm by viewModel.gpuEnabledByVm.collectAsStateWithLifecycle()
+    val gpuPackaged by viewModel.gpuPackaged.collectAsStateWithLifecycle()
+    val gpuHostSupported = remember { viewModel.isGpuHostSupported }
     val isDark = OxygenTheme.colors.isDark
     val hasFluidPill = fluidCloud.primaryAlert != null
     val topPadding = if (hasFluidPill) 64.dp else 14.dp
@@ -497,6 +500,7 @@ fun ControlDeckScreen(
                         vm = vm,
                         selected = vm.id == uiState.selectedVmId,
                         telemetry = liveTelemetry[vm.id],
+                        gpuAccelerated = gpuPackaged && gpuHostSupported && (gpuEnabledByVm[vm.id] ?: true),
                         entranceIndex = (idx + 4).coerceAtMost(8),
                         onSelect = { viewModel.selectVm(vm.id) },
                         onBootOrEnter = {
@@ -561,6 +565,7 @@ private fun VmInstanceCard(
     vm: VmInstanceEntity,
     selected: Boolean,
     telemetry: TrinityTelemetryEvent?,
+    gpuAccelerated: Boolean,
     entranceIndex: Int,
     onSelect: () -> Unit,
     onBootOrEnter: () -> Unit,
@@ -596,21 +601,7 @@ private fun VmInstanceCard(
         }
     }
 
-    val pulseAlpha = if (running || transitioning) {
-        val pulseTransition = rememberInfiniteTransition(label = "VmStatePulse_${vm.id}")
-        val animated by pulseTransition.animateFloat(
-            initialValue = 0.45f,
-            targetValue = 1.0f,
-            animationSpec = infiniteRepeatable(
-                animation = tween(durationMillis = 850, easing = LinearEasing),
-                repeatMode = RepeatMode.Reverse,
-            ),
-            label = "PulseDotAlpha",
-        )
-        animated
-    } else {
-        1f
-    }
+    val pulseAlpha = 1f
 
     val rawStateColor = when {
         running -> OxygenTheme.colors.trinityEmerald
@@ -778,6 +769,11 @@ private fun VmInstanceCard(
                         icon = Icons.Rounded.VisibilityOff,
                     )
                 }
+                StatusPillBadge(
+                    text = if (gpuAccelerated) "GPU · Vulkan" else "GPU · ANGLE",
+                    accent = if (gpuAccelerated) semanticEmerald else semanticBlue,
+                    icon = Icons.Rounded.Bolt,
+                )
                 StatusPillBadge(
                     text = "${profile.manufacturer} ${profile.model}",
                     accent = semanticBlue,

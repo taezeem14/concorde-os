@@ -11,6 +11,15 @@
 #include "sysnr.h"
 
 int tawc_usercopy_works = 0;
+static int tawc_usercopy_direct = 0;
+
+static int guest_range_plausible(uintptr_t addr, size_t len)
+{
+	if (addr < 0x1000ULL || addr >= 0x0001000000000000ULL) return 0;
+	if (len == 0) return 1;
+	uintptr_t end = addr + len;
+	return end >= addr && end <= 0x0001000000000000ULL;
+}
 
 #define TAWC_MADV_WIPEONFORK 18
 
@@ -72,6 +81,11 @@ static long vm_rw(long nr, struct iovec *liov, struct iovec *riov)
 
 long tawc_usercopy_init(void)
 {
+	if (tawc_legacy_seccomp) {
+		tawc_usercopy_direct = 1;
+		tawc_usercopy_works = 1;
+		return 0;
+	}
 	/* Probe: copy 1 byte from a known-good local address into a local
 	 * buffer through process_vm_readv. If the kernel honors it, mark
 	 * the helpers usable. */
@@ -82,6 +96,11 @@ long tawc_usercopy_init(void)
 	pid_cache_init();
 	long rv = vm_rw(TAWC_SYS_process_vm_readv, &liov, &riov);
 	if (rv == 1 && dst == 'x') {
+		tawc_usercopy_works = 1;
+		return 0;
+	}
+	if (rv == TAWC_ENOSYS || rv == TAWC_EPERM) {
+		tawc_usercopy_direct = 1;
 		tawc_usercopy_works = 1;
 		return 0;
 	}
@@ -99,6 +118,13 @@ long tawc_usercopy_init(void)
 static long readv_guest(void *dst, size_t len, const void *src)
 {
 	if (!tawc_usercopy_works) return TAWC_EFAULT;
+	if (tawc_usercopy_direct) {
+		if (!guest_range_plausible((uintptr_t)src, len)) return TAWC_EFAULT;
+		const unsigned char *s = (const unsigned char *)src;
+		unsigned char *d = (unsigned char *)dst;
+		for (size_t i = 0; i < len; i++) d[i] = s[i];
+		return (long)len;
+	}
 	struct iovec liov = { .iov_base = dst,        .iov_len = len };
 	struct iovec riov = { .iov_base = (void *)src, .iov_len = len };
 	return vm_rw(TAWC_SYS_process_vm_readv, &liov, &riov);
@@ -115,6 +141,15 @@ long tawc_copy_string_from_guest(char *dst, size_t cap,
 	if (!dst || cap == 0) return TAWC_EFAULT;
 	if (!guest_src) return TAWC_EFAULT;
 	if (!tawc_usercopy_works) return TAWC_EFAULT;
+	if (tawc_usercopy_direct) {
+		if (!guest_range_plausible((uintptr_t)guest_src, 1)) return TAWC_EFAULT;
+		for (size_t i = 0; i < cap; i++) {
+			char c = guest_src[i];
+			dst[i] = c;
+			if (c == 0) return (long)i;
+		}
+		return TAWC_ENAMETOOLONG;
+	}
 
 	/* The kernel only completes whole iovec elements, so a chunk that
 	 * runs into an unmapped page must be split at the page boundary
@@ -173,6 +208,13 @@ long tawc_copy_to_guest(void *guest_dst, const void *src, size_t n)
 	if (!guest_dst || !src) return TAWC_EFAULT;
 	if (n == 0) return 0;
 	if (!tawc_usercopy_works) return TAWC_EFAULT;
+	if (tawc_usercopy_direct) {
+		if (!guest_range_plausible((uintptr_t)guest_dst, n)) return TAWC_EFAULT;
+		const unsigned char *s = (const unsigned char *)src;
+		unsigned char *d = (unsigned char *)guest_dst;
+		for (size_t i = 0; i < n; i++) d[i] = s[i];
+		return 0;
+	}
 	struct iovec liov = { .iov_base = (void *)src,    .iov_len = n };
 	struct iovec riov = { .iov_base = guest_dst,      .iov_len = n };
 	long rv = vm_rw(TAWC_SYS_process_vm_writev, &liov, &riov);
@@ -185,6 +227,20 @@ long tawc_readv_from_guest(void *dst, const struct iovec *riov, int n)
 {
 	if (!dst || !riov || n <= 0) return TAWC_EFAULT;
 	if (!tawc_usercopy_works) return TAWC_EFAULT;
+	if (tawc_usercopy_direct) {
+		unsigned char *d = (unsigned char *)dst;
+		size_t total = 0;
+		for (int i = 0; i < n; i++) {
+			size_t len = riov[i].iov_len;
+			if (len == 0) continue;
+			if (!guest_range_plausible((uintptr_t)riov[i].iov_base, len))
+				return TAWC_EFAULT;
+			const unsigned char *s = (const unsigned char *)riov[i].iov_base;
+			for (size_t k = 0; k < len; k++) d[total + k] = s[k];
+			total += len;
+		}
+		return (long)total;
+	}
 	size_t total = 0;
 	for (int i = 0; i < n; i++) total += riov[i].iov_len;
 	struct iovec liov = { .iov_base = dst, .iov_len = total };

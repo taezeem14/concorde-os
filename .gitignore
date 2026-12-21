@@ -9,6 +9,11 @@ local.properties
 .cxx/
 .externalNativeBuild/
 native-engine/src/main/jniLibs/
+third_party/wayondroid/deps/mesa/
+third_party/wayondroid/deps/gfxstream/
+third_party/wayondroid/deps/rutabaga_gfx/
+third_party/wayondroid/deps/cleat/
+third_party/wayondroid/build/
 
 # Gradle wrapper JAR (self-bootstrapped by gradlew / gradlew.bat)
 gradle/wrapper/gradle-wrapper.jar

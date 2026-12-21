@@ -70,6 +70,13 @@ object OxygenTheme {
         get() = OxygenSpacing
 }
 
+private val OxygenMaterialShapes = Shapes(
+    small = OxygenShapes.iconTileShape,
+    medium = OxygenShapes.groupedCardShape,
+    large = OxygenShapes.bentoShape,
+    extraLarge = OxygenShapes.controlCenterShape,
+)
+
 /**
  * Root theme wrapper enforcing 1:1 OnePlus OxygenOS 16 visual tokens across ConcordeOS.
  */
@@ -80,14 +87,9 @@ fun ConcordeOxygenTheme(
     content: @Composable () -> Unit,
 ) {
     val palette = if (darkTheme) DarkOxygenPalette else LightOxygenPalette
-    val colorScheme = palette.toMaterialColorScheme()
-
-    val materialShapes = Shapes(
-        small = OxygenShapes.iconTileShape,
-        medium = OxygenShapes.groupedCardShape,
-        large = OxygenShapes.bentoShape,
-        extraLarge = OxygenShapes.controlCenterShape,
-    )
+    val colorScheme = androidx.compose.runtime.remember(darkTheme) {
+        palette.toMaterialColorScheme()
+    }
 
     CompositionLocalProvider(
         LocalOxygenColors provides palette,
@@ -97,7 +99,7 @@ fun ConcordeOxygenTheme(
         MaterialTheme(
             colorScheme = colorScheme,
             typography = OneSansTypography,
-            shapes = materialShapes,
+            shapes = OxygenMaterialShapes,
             content = content,
         )
     }

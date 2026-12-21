@@ -9,12 +9,16 @@ import android.view.MotionEvent
 import android.view.Surface
 import com.concorde.os.engine.ConcordeNativeBridge
 import com.concorde.os.engine.WayondroidNativeBridge
+import com.concorde.os.host.data.CuratedGuestApp
 import com.concorde.os.host.data.EncryptedSnapshotEngine
+import com.concorde.os.host.data.GuestAppInstallState
+import com.concorde.os.host.data.GuestAppInstaller
 import com.concorde.os.host.data.IdentitySpooferManager
 import com.concorde.os.host.data.OtaDownloadState
 import com.concorde.os.host.data.OtaRomDownloader
 import com.concorde.os.host.data.SnapshotEntity
 import com.concorde.os.host.data.TarZstArchiveExtractor
+import com.concorde.os.host.data.UniversalRomImporter
 import com.concorde.os.host.data.VmDatabase
 import com.concorde.os.host.data.VmInstanceEntity
 import com.concorde.os.host.data.WaydroidImageVariant
@@ -88,6 +92,8 @@ class ConcordeVmRepository(
     private val snapshotEngine: EncryptedSnapshotEngine = EncryptedSnapshotEngine(archiveExtractor, otaDownloader),
     private val identitySpoofer: IdentitySpooferManager = IdentitySpooferManager(),
     private val waydroidInstaller: WaydroidRomInstaller = WaydroidRomInstaller(),
+    private val universalImporter: UniversalRomImporter = UniversalRomImporter(waydroidInstaller, archiveExtractor),
+    private val guestAppInstaller: GuestAppInstaller = GuestAppInstaller(),
     private val wayondroidClient: WayondroidEngineClient = WayondroidEngineClient(
         nativeLibDirProvider = { context.applicationInfo?.nativeLibraryDir.orEmpty() },
         instancesBaseDirProvider = { File(context.filesDir, "concorde/vms") },
@@ -109,6 +115,24 @@ class ConcordeVmRepository(
 
     private val _waydroidState = MutableStateFlow<WaydroidInstallState>(WaydroidInstallState.Idle)
     val waydroidState: StateFlow<WaydroidInstallState> = _waydroidState.asStateFlow()
+
+    private val _guestAppState = MutableStateFlow<GuestAppInstallState>(GuestAppInstallState.Idle)
+    val guestAppState: StateFlow<GuestAppInstallState> = _guestAppState.asStateFlow()
+
+    val guestAppCatalog: List<CuratedGuestApp>
+        get() = guestAppInstaller.catalog
+
+    private val _enginePackaged = MutableStateFlow(false)
+    val enginePackaged: StateFlow<Boolean> = _enginePackaged.asStateFlow()
+
+    private val _gpuPackaged = MutableStateFlow(false)
+    val gpuPackaged: StateFlow<Boolean> = _gpuPackaged.asStateFlow()
+
+    private val _wayondroidVmIds = MutableStateFlow<Set<String>>(emptySet())
+    val wayondroidVmIds: StateFlow<Set<String>> = _wayondroidVmIds.asStateFlow()
+
+    private val _gpuEnabledByVm = MutableStateFlow<Map<String, Boolean>>(emptyMap())
+    val gpuEnabledByVm: StateFlow<Map<String, Boolean>> = _gpuEnabledByVm.asStateFlow()
 
     val fluidCloudState: StateFlow<FluidCloudSnapshot> = fluidCloud.state
 
@@ -145,7 +169,10 @@ class ConcordeVmRepository(
 
     init {
         scope.launch {
+            _enginePackaged.value = wayondroidClient.isBinaryPackaged()
+            _gpuPackaged.value = wayondroidClient.isGpuPackaged()
             runCatching { ensureReconciled() }
+            runCatching { refreshVmMetadataCache() }
         }
         scope.launch {
             wayondroidClient.events.collect { event ->
@@ -155,11 +182,52 @@ class ConcordeVmRepository(
     }
 
     fun isWayondroidVm(vm: VmInstanceEntity): Boolean =
-        File(vmDir(vm.id), "system.img").isFile
+        _wayondroidVmIds.value.contains(vm.id) || File(vmDir(vm.id), "system.img").isFile
 
-    fun isWayondroidEnginePackaged(): Boolean = wayondroidClient.isBinaryPackaged()
+    fun isWayondroidEnginePackaged(): Boolean = _enginePackaged.value || wayondroidClient.isBinaryPackaged()
+
+    fun isWayondroidGpuPackaged(): Boolean = _gpuPackaged.value || wayondroidClient.isGpuPackaged()
+
+    fun isGpuHostSupported(): Boolean = Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q
 
     fun isWayondroidHostApi28Warning(): Boolean = Build.VERSION.SDK_INT < Build.VERSION_CODES.Q
+
+    private fun defaultGpuEnabled(): Boolean = isGpuHostSupported() && isWayondroidGpuPackaged()
+
+    fun isVmGpuEnabled(vmId: String): Boolean {
+        _gpuEnabledByVm.value[vmId]?.let { return it }
+        val conf = File(vmDir(vmId), "gpu.conf")
+        if (!conf.isFile) return defaultGpuEnabled()
+        val raw = runCatching { conf.readText(StandardCharsets.UTF_8) }.getOrNull().orEmpty()
+        return raw.lineSequence()
+            .firstOrNull { it.startsWith("gpu_enabled=") }
+            ?.substringAfter('=')
+            ?.trim()
+            ?.equals("true", ignoreCase = true)
+            ?: defaultGpuEnabled()
+    }
+
+    suspend fun setVmGpuEnabled(vmId: String, enabled: Boolean) = withContext(Dispatchers.IO) {
+        val effective = enabled && isGpuHostSupported()
+        val conf = File(ensureVmDirectories(vmId), "gpu.conf")
+        writeTextAtomically(conf, "gpu_enabled=$effective\n")
+        _gpuEnabledByVm.update { it + (vmId to effective) }
+    }
+
+    private suspend fun refreshVmMetadataCache() {
+        val all = vmDao.getAll()
+        val wayIds = LinkedHashSet<String>()
+        val gpuMap = LinkedHashMap<String, Boolean>()
+        for (vm in all) {
+            val dir = vmDir(vm.id)
+            if (File(dir, "system.img").isFile) {
+                wayIds.add(vm.id)
+            }
+            gpuMap[vm.id] = isVmGpuEnabled(vm.id)
+        }
+        _wayondroidVmIds.value = wayIds
+        _gpuEnabledByVm.value = gpuMap
+    }
 
     fun wayondroidVinefbPath(vmId: String): String =
         File(vmDir(vmId), "shared/vinefb").absolutePath
@@ -455,6 +523,7 @@ class ConcordeVmRepository(
 
         val ramBudget = vm.allocatedRamMb.coerceIn(512, 16384)
         val refreshHz = vm.fpsCap.coerceIn(30, 120)
+        val useGpu = isVmGpuEnabled(vmId) && isWayondroidGpuPackaged() && isGpuHostSupported()
         val startReply = wayondroidClient.request(
             "start",
             vmId,
@@ -464,6 +533,7 @@ class ConcordeVmRepository(
             "dpi=${vm.dpi}",
             "refresh=$refreshHz",
             "ram_mb=$ramBudget",
+            "graphics=${if (useGpu) "gfxstream" else "software"}",
             timeoutMs = 45_000L,
         )
         if (!startReply.ok) {
@@ -857,6 +927,7 @@ class ConcordeVmRepository(
             }
             val rootfsPath = File(vmDir(vm.id), "rootless/rootfs").absolutePath
             vmDao.updateRomInfo(vm.id, versionLabel, rootfsPath)
+            _wayondroidVmIds.update { it + vm.id }
             _waydroidState.value = WaydroidInstallState.Ready(versionLabel, vm.id)
         } catch (ce: CancellationException) {
             _waydroidState.value = WaydroidInstallState.Error("Waydroid download cancelled", retryVariant = variant)
@@ -879,42 +950,165 @@ class ConcordeVmRepository(
         displayName: String,
         inputStreamProvider: () -> InputStream,
         targetVmId: String? = null,
+    ) = importUniversalRom(
+        displayName = displayName,
+        inputStreamProvider = inputStreamProvider,
+        autoPairWaydroidVendor = true,
+        targetVmId = targetVmId,
+    )
+
+    suspend fun importUniversalRom(
+        displayName: String,
+        inputStreamProvider: () -> InputStream,
+        autoPairWaydroidVendor: Boolean = true,
+        targetVmId: String? = null,
     ) = withContext(Dispatchers.IO) {
         val vm = resolveTargetVm(targetVmId)
-            ?: throw IllegalStateException("No VM instance available to import .vrom into")
+            ?: throw IllegalStateException("No VM instance available to import ROM into")
         if (vm.state == STATE_RUNNING || vm.state == STATE_BOOTING) {
             vmMutex(vm.id).withLock { stopInstanceLocked(vm.id, force = false) }
         }
         activeWaydroidJob = currentCoroutineContext()[Job]
+        val alertId = "rom-import-${vm.id}"
         try {
             _waydroidState.value = WaydroidInstallState.Installing(
                 label = displayName,
-                stage = "Opening .vrom package…",
-                progress = 0.05f,
+                stage = "Detecting ROM format…",
+                progress = 0.04f,
             )
-            val versionLabel = waydroidInstaller.importVromStream(
+            val result = universalImporter.importRom(
+                displayName = displayName,
                 inputStreamProvider = inputStreamProvider,
                 vmDir = ensureVmDirectories(vm.id),
+                rootfsDir = rootfsDir(vm.id),
+                cacheDir = otaDir(),
+                autoPairWaydroidVendor = autoPairWaydroidVendor,
             ) { stage, progress ->
                 _waydroidState.value = WaydroidInstallState.Installing(
                     label = displayName,
                     stage = stage,
                     progress = progress,
                 )
+                fluidCloud.upsert(
+                    FluidCloudEvent(
+                        alertId = alertId,
+                        category = FluidAlertCategory.OTA_DOWNLOAD,
+                        title = displayName,
+                        subtitle = stage,
+                        accentHex = "#1A73E8",
+                        progress = progress,
+                        active = true,
+                    ),
+                )
             }
-            val rootfsPath = File(vmDir(vm.id), "rootless/rootfs").absolutePath
-            vmDao.updateRomInfo(vm.id, versionLabel, rootfsPath)
-            _waydroidState.value = WaydroidInstallState.Ready(versionLabel, vm.id)
+            val rootfsPath = if (result.isRootlessContainer) {
+                File(vmDir(vm.id), "rootless/rootfs").absolutePath
+            } else {
+                rootfsDir(vm.id).absolutePath
+            }
+            vmDao.updateRomInfo(vm.id, result.displayVersion, rootfsPath)
+            if (result.isRootlessContainer) {
+                _wayondroidVmIds.update { it + vm.id }
+            }
+            _waydroidState.value = WaydroidInstallState.Ready(result.displayVersion, vm.id)
         } catch (ce: CancellationException) {
-            _waydroidState.value = WaydroidInstallState.Error(".vrom import cancelled")
+            _waydroidState.value = WaydroidInstallState.Error("ROM import cancelled")
             throw ce
         } catch (oom: OutOfMemoryError) {
-            _waydroidState.value = WaydroidInstallState.Error("Out of memory importing .vrom")
+            _waydroidState.value = WaydroidInstallState.Error("Out of memory importing ROM")
             throw oom
         } catch (e: Exception) {
-            _waydroidState.value = WaydroidInstallState.Error(e.message ?: ".vrom import failed")
+            _waydroidState.value = WaydroidInstallState.Error(e.message ?: "ROM import failed")
         } finally {
+            fluidCloud.dismiss(alertId)
             activeWaydroidJob = null
+        }
+    }
+
+    suspend fun installCuratedGuestApp(
+        app: CuratedGuestApp,
+        targetVmId: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val vm = resolveTargetVm(targetVmId)
+            ?: throw IllegalStateException("No VM instance available")
+        if (!activeWayondroidVms.contains(vm.id)) {
+            val msg = "Boot ${vm.name} first before installing ${app.name} into the guest container."
+            _guestAppState.value = GuestAppInstallState.Error(msg)
+            return@withContext
+        }
+        try {
+            _guestAppState.value = GuestAppInstallState.Working(app.name, "Starting download…", 0.05f)
+            val msg = guestAppInstaller.installCuratedApp(
+                app = app,
+                vmId = vm.id,
+                vmDir = vmDir(vm.id),
+                wayondroidClient = wayondroidClient,
+            ) { stage, progress ->
+                _guestAppState.value = GuestAppInstallState.Working(app.name, stage, progress)
+            }
+            _guestAppState.value = GuestAppInstallState.Done("${app.name}: $msg")
+        } catch (ce: CancellationException) {
+            _guestAppState.value = GuestAppInstallState.Error("Cancelled")
+            throw ce
+        } catch (e: Exception) {
+            _guestAppState.value = GuestAppInstallState.Error(e.message ?: "Failed to install ${app.name}")
+        }
+    }
+
+    suspend fun installLocalGuestApk(
+        displayName: String,
+        inputStreamProvider: () -> InputStream,
+        targetVmId: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val vm = resolveTargetVm(targetVmId)
+            ?: throw IllegalStateException("No VM instance available")
+        if (!activeWayondroidVms.contains(vm.id)) {
+            val msg = "Boot ${vm.name} first before sideloading APKs into the guest."
+            _guestAppState.value = GuestAppInstallState.Error(msg)
+            return@withContext
+        }
+        try {
+            _guestAppState.value = GuestAppInstallState.Working(displayName, "Staging APK…", 0.1f)
+            val msg = guestAppInstaller.installLocalApk(
+                displayName = displayName,
+                inputStreamProvider = inputStreamProvider,
+                vmId = vm.id,
+                vmDir = vmDir(vm.id),
+                wayondroidClient = wayondroidClient,
+            ) { stage, progress ->
+                _guestAppState.value = GuestAppInstallState.Working(displayName, stage, progress)
+            }
+            _guestAppState.value = GuestAppInstallState.Done("$displayName: $msg")
+        } catch (ce: CancellationException) {
+            _guestAppState.value = GuestAppInstallState.Error("APK install cancelled")
+            throw ce
+        } catch (e: Exception) {
+            _guestAppState.value = GuestAppInstallState.Error(e.message ?: "APK install failed")
+        }
+    }
+
+    suspend fun applyOxygenOsGuestPreset(targetVmId: String? = null) = withContext(Dispatchers.IO) {
+        val vm = resolveTargetVm(targetVmId)
+            ?: throw IllegalStateException("No VM instance available")
+        if (!activeWayondroidVms.contains(vm.id)) {
+            val msg = "Boot ${vm.name} first before applying OxygenOS guest tweaks."
+            _guestAppState.value = GuestAppInstallState.Error(msg)
+            return@withContext
+        }
+        try {
+            _guestAppState.value = GuestAppInstallState.Working("OxygenOS Feel", "Applying settings…", 0.3f)
+            val msg = guestAppInstaller.applyOxygenOsFeelPreset(
+                vmId = vm.id,
+                wayondroidClient = wayondroidClient,
+            ) { stage, progress ->
+                _guestAppState.value = GuestAppInstallState.Working("OxygenOS Feel", stage, progress)
+            }
+            _guestAppState.value = GuestAppInstallState.Done(msg)
+        } catch (ce: CancellationException) {
+            _guestAppState.value = GuestAppInstallState.Error("Cancelled")
+            throw ce
+        } catch (e: Exception) {
+            _guestAppState.value = GuestAppInstallState.Error(e.message ?: "Failed to apply guest preset")
         }
     }
 
@@ -927,13 +1121,14 @@ class ConcordeVmRepository(
         buildString {
             appendLine("Engine: Wayondroid rootless (tawcroot + binderd)")
             appendLine("Host API: Android ${Build.VERSION.RELEASE} (SDK ${Build.VERSION.SDK_INT})")
-            appendLine("Binaries packaged: ${wayondroidClient.isBinaryPackaged()}")
+            appendLine("Binaries packaged: ${isWayondroidEnginePackaged()} | GPU Vulkan stack: ${isWayondroidGpuPackaged()}")
+            appendLine("GPU mode: ${if (isVmGpuEnabled(vmId) && isGpuHostSupported()) "gfxstream (Vulkan)" else "software (ANGLE/lavapipe)"}")
             if (isWayondroidHostApi28Warning()) {
-                appendLine("Note: API 28 Zygote seccomp blocks raw memfd_create (Android 10+ / API 29+ recommended).")
+                appendLine("Compat: Android 9 (API 28) legacy seccomp compatibility active.")
             }
             appendLine("Helper diag: ${reply.payload.ifBlank { "helper not connected" }}")
             if (logsDir.isDirectory) {
-                for (name in listOf("prepare.log", "init.log", "binderd.log", "vine_wl.log", "vine_pulse.log")) {
+                for (name in listOf("prepare.log", "init.log", "binderd.log", "vine_wl.log", "vine_kumquat.log", "vine_pulse.log")) {
                     val f = File(logsDir, name)
                     if (f.isFile && f.length() > 0L) {
                         val lines = runCatching { f.readLines(StandardCharsets.UTF_8) }.getOrDefault(emptyList())

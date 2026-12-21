@@ -258,10 +258,10 @@ static long handle_close_range(const tawcroot_syscall_args *args,
 	 * (verified on the emulator), so this one is safe to emit raw.
 	 * Our own filter traps NR unshare for the guest, but the raw stub
 	 * is IP-allowlisted past it. */
-	if (flags & TAWC_CLOSE_RANGE_UNSHARE) {
+	if ((flags & TAWC_CLOSE_RANGE_UNSHARE) && !tawc_legacy_seccomp) {
 		long rv = TAWC_RAW(TAWC_SYS_unshare, TAWC_CLONE_FILES,
 				   0, 0, 0, 0, 0);
-		if (rv < 0) return rv;
+		if (rv < 0 && rv != TAWC_ENOSYS) return rv;
 	}
 
 	long dirfd = TAWC_RAW(TAWC_SYS_openat, AT_FDCWD,

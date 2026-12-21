@@ -218,6 +218,7 @@ SRC_C_PROD=(
     "$TAWCROOT_DIR/src/exec_state.c"
     "$TAWCROOT_DIR/src/exec_handler.c"
     "$TAWCROOT_DIR/src/syscalls_exec.c"
+    "$TAWCROOT_DIR/src/compat.c"
     "$TAWCROOT_DIR/src/supervisor.c"
 )
 SRC_C_TESTHOST_EXTRA=(

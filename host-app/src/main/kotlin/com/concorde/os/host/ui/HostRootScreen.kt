@@ -98,7 +98,6 @@ fun HostRootScreen(
     val instances by viewModel.instances.collectAsStateWithLifecycle()
     val otaState by viewModel.otaState.collectAsStateWithLifecycle()
     val fluidCloud by viewModel.fluidCloudState.collectAsStateWithLifecycle()
-    val liveTelemetry by viewModel.liveTelemetry.collectAsStateWithLifecycle()
 
     val selectedVm = remember(instances, uiState.selectedVmId) {
         instances.firstOrNull { it.id == uiState.selectedVmId } ?: instances.firstOrNull()
@@ -157,7 +156,6 @@ fun HostRootScreen(
                     uiState = uiState,
                     instances = instances,
                     fluidCloud = fluidCloud,
-                    liveTelemetry = liveTelemetry,
                 )
 
                 HostTab.ROM_HUB -> RomHubScreen(
@@ -170,7 +168,6 @@ fun HostRootScreen(
                     viewModel = viewModel,
                     vm = selectedVm,
                     fluidCloud = fluidCloud,
-                    telemetry = selectedVm?.let { liveTelemetry[it.id] },
                     fpsHudVisible = uiState.fpsHudVisible,
                     smartSidebarOpen = uiState.smartSidebarOpen,
                 )

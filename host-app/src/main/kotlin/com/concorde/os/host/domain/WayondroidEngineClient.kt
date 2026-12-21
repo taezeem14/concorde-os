@@ -1,5 +1,6 @@
 package com.concorde.os.host.domain
 
+import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -77,12 +78,29 @@ object WayondroidProtocol {
         }
         return map
     }
+
+    fun describeExitCode(code: Int): String {
+        if (code < 128) return "exit $code"
+        val sig = code - 128
+        val name = when (sig) {
+            4 -> "SIGILL"
+            6 -> "SIGABRT"
+            7 -> "SIGBUS"
+            9 -> "SIGKILL"
+            11 -> "SIGSEGV"
+            13 -> "SIGPIPE"
+            15 -> "SIGTERM"
+            31 -> "SIGSYS (seccomp)"
+            else -> "SIG$sig"
+        }
+        return "exit $code ($name)"
+    }
 }
 
 /**
  * Manages the rootless `libvine_helper.so --rootless` child process (`tawcroot` + `binderd` +
- * `vine_wl` + `vine_pulse`) that boots real Waydroid LineageOS 20 (Android 13+) guest images
- * completely unprivileged inside the host app's UID.
+ * `vine_wl` + `vine_pulse` + optional `vine_kumquat`/`gfxstream` Vulkan GPU stack) that boots
+ * Android 13+ guest containers completely unprivileged inside the host app's UID.
  */
 class WayondroidEngineClient(
     private val nativeLibDirProvider: () -> String,
@@ -123,6 +141,14 @@ class WayondroidEngineClient(
             ).all { File(dir, it).isFile }
     }
 
+    fun isGpuPackaged(): Boolean {
+        val dir = nativeLibDirProvider()
+        if (dir.isBlank()) return false
+        return File(dir, "libvine_kumquat.so").let { it.isFile && it.canExecute() } &&
+            File(dir, "libgfxstream_backend.so").isFile &&
+            File(dir, "libvine_vk_gfxstream.so").isFile
+    }
+
     suspend fun ensureConnected(timeoutMs: Long = 20_000L): Result<Unit> = connectLock.withLock {
         if (_connected.value && process?.isAlive == true) {
             return@withLock Result.success(Unit)
@@ -137,6 +163,7 @@ class WayondroidEngineClient(
             )
         }
         val baseDir = instancesBaseDirProvider().apply { mkdirs() }
+        val tmpDir = File(baseDir, ".tmp").apply { mkdirs() }
 
         val proc = try {
             ProcessBuilder(
@@ -146,10 +173,13 @@ class WayondroidEngineClient(
                 baseDir.absolutePath,
                 "--libdir",
                 libDir,
-            )
-                .redirectErrorStream(false)
-                .start()
+            ).apply {
+                environment()["TMPDIR"] = tmpDir.absolutePath
+                environment()["LD_LIBRARY_PATH"] = libDir
+                redirectErrorStream(false)
+            }.start()
         } catch (t: Throwable) {
+            safeLogE("Failed to launch Wayondroid helper", t)
             return@withLock Result.failure(
                 IllegalStateException("Failed to launch Wayondroid helper: ${t.message}", t),
             )
@@ -157,9 +187,10 @@ class WayondroidEngineClient(
 
         process = proc
         val readyGate = CompletableDeferred<Unit>()
+        val stderrDone = CompletableDeferred<Unit>()
         jobs = listOf(
-            scope.launch { readLoop(proc, readyGate) },
-            scope.launch { drainStderr(proc) },
+            scope.launch { readLoop(proc, readyGate, stderrDone) },
+            scope.launch { drainStderr(proc, stderrDone) },
             scope.launch { writeLoop(proc) },
         )
 
@@ -173,14 +204,20 @@ class WayondroidEngineClient(
         } ?: false
 
         if (!readyOk) {
-            val detail = synchronized(stderrTail) { stderrTail.takeLast(4).joinToString(" ").trim() }
+            withTimeoutOrNull(400L) { stderrDone.await() }
+            val exitInfo = runCatching {
+                if (!proc.isAlive) WayondroidProtocol.describeExitCode(proc.exitValue()) else null
+            }.getOrNull()
+            val detail = synchronized(stderrTail) { stderrTail.takeLast(6).joinToString(" | ").trim() }
             teardownLocked()
-            return@withLock Result.failure(
-                IllegalStateException(
-                    if (detail.isNotBlank()) "Wayondroid helper failed: $detail"
-                    else "Wayondroid helper timed out starting",
-                ),
-            )
+            val msg = buildString {
+                append("Wayondroid helper failed")
+                if (exitInfo != null) append(" ($exitInfo)")
+                if (detail.isNotBlank()) append(": $detail")
+                else if (exitInfo == null) append(": timed out waiting for ready signal")
+            }
+            safeLogE(msg, null)
+            return@withLock Result.failure(IllegalStateException(msg))
         }
 
         val hello = rawRequest("hello", emptyList(), 8_000L)
@@ -189,6 +226,7 @@ class WayondroidEngineClient(
             return@withLock Result.failure(IllegalStateException("Wayondroid handshake failed: ${hello.payload}"))
         }
         _connected.value = true
+        safeLogI("Connected to Wayondroid rootless helper: ${hello.payload.replace('\n', ' ')}")
         Result.success(Unit)
     }
 
@@ -232,7 +270,11 @@ class WayondroidEngineClient(
         }
     }
 
-    private fun readLoop(proc: Process, readyGate: CompletableDeferred<Unit>) {
+    private suspend fun readLoop(
+        proc: Process,
+        readyGate: CompletableDeferred<Unit>,
+        stderrDone: CompletableDeferred<Unit>,
+    ) {
         try {
             proc.inputStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 for (line in lines) {
@@ -244,6 +286,7 @@ class WayondroidEngineClient(
                         if (eventName == "ready") {
                             readyGate.complete(Unit)
                         } else {
+                            safeLogI("event=$eventName args=$eventArgs")
                             _events.tryEmit(WayondroidEvent(eventName, eventArgs))
                         }
                     } else if (fields.size >= 3) {
@@ -257,8 +300,16 @@ class WayondroidEngineClient(
         } catch (_: IOException) {
             // Stream closed on process termination.
         }
-        val tail = synchronized(stderrTail) { stderrTail.takeLast(3).joinToString(" ").trim() }
-        val reason = if (tail.isNotBlank()) "Wayondroid helper exited: $tail" else "Wayondroid helper exited"
+        withTimeoutOrNull(400L) { stderrDone.await() }
+        val exitCode = runCatching { proc.waitFor() }.getOrNull()
+        val exitText = exitCode?.let(WayondroidProtocol::describeExitCode)
+        val tail = synchronized(stderrTail) { stderrTail.takeLast(4).joinToString(" | ").trim() }
+        val reason = buildString {
+            append("Wayondroid helper exited")
+            if (exitText != null) append(" ($exitText)")
+            if (tail.isNotBlank()) append(": $tail")
+        }
+        safeLogW(reason)
         readyGate.completeExceptionally(IOException(reason))
         pending.values.forEach { it.complete(WayondroidReply(false, reason)) }
         pending.clear()
@@ -268,18 +319,21 @@ class WayondroidEngineClient(
         }
     }
 
-    private fun drainStderr(proc: Process) {
+    private fun drainStderr(proc: Process, done: CompletableDeferred<Unit>) {
         try {
             proc.errorStream.bufferedReader(Charsets.UTF_8).useLines { lines ->
                 for (line in lines) {
+                    if (line.isNotBlank()) safeLogW("stderr: $line")
                     synchronized(stderrTail) {
                         stderrTail.addLast(line)
-                        while (stderrTail.size > 16) stderrTail.removeFirst()
+                        while (stderrTail.size > 24) stderrTail.removeFirst()
                     }
                 }
             }
         } catch (_: IOException) {
             // Process exited.
+        } finally {
+            done.complete(Unit)
         }
     }
 
@@ -305,11 +359,29 @@ class WayondroidEngineClient(
         if (p != null) {
             runCatching { p.destroy() }
         }
+        while (writeQueue.tryReceive().isSuccess) {
+            // Drain any stale queued requests from the previous helper instance.
+        }
+        backlog.set(0)
+        synchronized(stderrTail) { stderrTail.clear() }
         pending.values.forEach { it.complete(WayondroidReply(false, "Wayondroid helper stopped")) }
         pending.clear()
     }
 
+    private fun safeLogI(msg: String) {
+        runCatching { Log.i(TAG, msg) }
+    }
+
+    private fun safeLogW(msg: String) {
+        runCatching { Log.w(TAG, msg) }
+    }
+
+    private fun safeLogE(msg: String, t: Throwable?) {
+        runCatching { if (t != null) Log.e(TAG, msg, t) else Log.e(TAG, msg) }
+    }
+
     companion object {
+        private const val TAG = "WayondroidEngine"
         private const val MAX_INPUT_BACKLOG = 24
     }
 }

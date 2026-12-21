@@ -181,7 +181,7 @@ static void *map_shared(int fd, size_t len, int prot)
 
 static long new_memfd(const char *name, size_t size)
 {
-	long fd = TAWC_RAW(TAWC_SYS_memfd_create, (long)name, MFD_CLOEXEC, 0, 0, 0, 0);
+	long fd = tawc_memfd_create(name, MFD_CLOEXEC);
 	if (fd < 0) return fd;
 	long rv = TAWC_RAW(TAWC_SYS_ftruncate, fd, (long)size, 0, 0, 0, 0);
 	if (rv < 0) {

@@ -192,7 +192,9 @@ static long install_filter_flags(const int *trap_nrs, size_t n_traps,
 		}
 	}
 #endif
-	long rv = tawc_seccomp(SECCOMP_SET_MODE_FILTER, flags, &fprog);
+	long rv = (tawc_legacy_seccomp && flags == 0)
+		? tawc_prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, (long)&fprog, 0, 0)
+		: tawc_seccomp(SECCOMP_SET_MODE_FILTER, flags, &fprog);
 	/* TSYNC returns the tid of a thread it could not sync, not -errno. */
 	return rv > 0 ? TAWC_EAGAIN : rv;
 }

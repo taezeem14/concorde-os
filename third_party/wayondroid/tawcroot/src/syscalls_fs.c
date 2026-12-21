@@ -1847,6 +1847,7 @@ static void statx_mnt_id_from_fdinfo(int fd, struct statx *sx)
 void tawcroot_statx_fill_mnt_id(int dirfd, const char *path,
 				unsigned int req_mask, struct statx *sx)
 {
+	if (tawc_legacy_seccomp || tawc_no_statx) return;
 	if (!(req_mask & (STATX_MNT_ID | STATX_MNT_ID_UNIQUE))) return;
 	if (sx->stx_mask & (STATX_MNT_ID | STATX_MNT_ID_UNIQUE)) return;
 	if (!path || !path[0]) {
@@ -1909,6 +1910,7 @@ static long finish_statx_direct(long rv, struct statx *guest_out)
 static long handle_statx(const tawcroot_syscall_args *args, ucontext_t *uc)
 {
 	(void)uc;
+	if (tawc_legacy_seccomp || tawc_no_statx) return TAWC_ENOSYS;
 	int    dirfd = (int)args->a;
 	const char *path = (const char *)(uintptr_t)args->b;
 	int    flags = (int)args->c;
@@ -2131,8 +2133,8 @@ static long handle_inotify_add_watch(const tawcroot_syscall_args *args,
 static long link_fallback_v1(int src_fd, const char *src_suf,
 			     int dst_fd, const char *dst_suf, long orig_rv)
 {
-	long re = TAWC_RAW(TAWC_SYS_renameat2, src_fd, (long)src_suf,
-			   dst_fd, (long)dst_suf, RENAME_NOREPLACE, 0);
+	long re = tawc_renameat2_safe(src_fd, src_suf,
+				      dst_fd, dst_suf, RENAME_NOREPLACE);
 	/* EEXIST/EXDEV are errors link() itself defines — surface them.
 	 * Anything else means the emulation can't work here; report the
 	 * original link failure. */
@@ -2166,8 +2168,7 @@ static long link_fallback_v1(int src_fd, const char *src_suf,
 	if (!se) return 0;
 	/* Symlink-back failed: roll the rename back so the failed link
 	 * leaves the tree unchanged. */
-	TAWC_RAW(TAWC_SYS_renameat2, dst_fd, (long)dst_suf,
-		 src_fd, (long)src_suf, 0, 0);
+	tawc_renameat2_safe(dst_fd, dst_suf, src_fd, src_suf, 0);
 	return orig_rv;
 }
 
@@ -2251,15 +2252,14 @@ static long link_shm_bind(const struct fs_path *o, const struct fs_path *n,
 {
 	if (o->fd != n->fd || has_slash(o->path) || has_slash(n->path))
 		return TAWC_EXDEV;
-	long re = TAWC_RAW(TAWC_SYS_renameat2, o->fd, (long)o->path,
-			   n->fd, (long)n->path, RENAME_NOREPLACE, 0);
+	long re = tawc_renameat2_safe(o->fd, o->path,
+				      n->fd, n->path, RENAME_NOREPLACE);
 	if (re == TAWC_EEXIST || re == TAWC_EXDEV) return re;
 	if (re) return orig_rv;
 	if (!TAWC_RAW(TAWC_SYS_symlinkat, (long)n->path, o->fd,
 		      (long)o->path, 0, 0, 0))
 		return 0;
-	TAWC_RAW(TAWC_SYS_renameat2, n->fd, (long)n->path,
-		 o->fd, (long)o->path, 0, 0);
+	tawc_renameat2_safe(n->fd, n->path, o->fd, o->path, 0);
 	return orig_rv;
 }
 
@@ -2672,8 +2672,8 @@ static long do_renameat(int olddirfd, const char *oldpath,
 	if (dies && tawcroot_owners_doomed(told.fd, told.path, &src) &&
 	    src.dev == gone.dev && src.ino == gone.ino)
 		dies = 0;
-	long rv = TAWC_RAW(TAWC_SYS_renameat2, told.fd, (long)told.path,
-			   tnew.fd, (long)tnew.path, rflags, 0);
+	long rv = tawc_renameat2_safe(told.fd, told.path,
+				      tnew.fd, tnew.path, rflags);
 	if (!rv && dies) tawcroot_owners_forget(&gone);
 	rename_mutated(&told, &tnew);
 	return rv;
@@ -3117,8 +3117,24 @@ static long handle_fremovexattr(const tawcroot_syscall_args *args,
 	return TAWC_RAW(TAWC_SYS_fremovexattr, args->a, args->b, 0, 0, 0, 0);
 }
 
+static long handle_memfd_create(const tawcroot_syscall_args *args, ucontext_t *uc)
+{
+	(void)uc;
+	char name[64];
+	const char *gname = (const char *)(uintptr_t)args->a;
+	if (!gname) return TAWC_EFAULT;
+	long len = tawc_copy_string_from_guest(name, sizeof name, gname);
+	if (len == TAWC_EFAULT) return TAWC_EFAULT;
+	if (len < 0) {
+		name[0] = 'm';
+		name[1] = 0;
+	}
+	return tawc_memfd_create(name, (unsigned int)args->b);
+}
+
 void tawcroot_fs_register(void)
 {
+	tawcroot_dispatch_install_lazy(TAWC_SYS_memfd_create, handle_memfd_create);
 	tawcroot_dispatch_install(TAWC_SYS_openat,      handle_openat);
 	tawcroot_dispatch_install(TAWC_SYS_fstatat,     handle_newfstatat);
 	tawcroot_dispatch_install(TAWC_SYS_fstat,       handle_fstat);

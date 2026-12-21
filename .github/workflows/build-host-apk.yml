@@ -59,6 +59,29 @@ jobs:
         with:
           validate-wrappers: false
 
+      - name: Cache Wayondroid GPU stack (gfxstream + Mesa + vine_kumquat)
+        id: gpu-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            native-engine/src/main/jniLibs/arm64-v8a/libgfxstream_backend.so
+            native-engine/src/main/jniLibs/arm64-v8a/libc++_shared.so
+            native-engine/src/main/jniLibs/arm64-v8a/libvine_kumquat.so
+            native-engine/src/main/jniLibs/arm64-v8a/libvine_vk_gfxstream.so
+          key: wayondroid-gpu-v1-ndk26-${{ hashFiles('third_party/wayondroid/deps/**', 'third_party/wayondroid/gpu/**', 'third_party/wayondroid/scripts/gpu/**', 'third_party/wayondroid/scripts/lib/deps.sh') }}
+
+      - name: Build Wayondroid GPU stack (gfxstream + Mesa + vine_kumquat)
+        if: steps.gpu-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ninja-build pkg-config python3-pip python3-mako python3-yaml bison flex patch
+          python3 -m pip install --break-system-packages --quiet 'meson>=1.5'
+          export PATH="$HOME/.local/bin:$PATH"
+          meson --version
+          rustup target add aarch64-linux-android
+          chmod +x third_party/wayondroid/scripts/gpu/*.sh
+          ANDROID_NDK_HOME="$ANDROID_HOME/ndk/26.1.10909125" bash third_party/wayondroid/scripts/gpu/build-gpu.sh
+
       - name: Build Debug & Release APKs
         run: |
           chmod +x gradlew
@@ -163,13 +186,17 @@ jobs:
             libvine_pulse.so \
             libvine_hal_service.so \
             libvine_gralloc.so \
-            libvine_vold_shim.so; do
+            libvine_vold_shim.so \
+            libgfxstream_backend.so \
+            libc++_shared.so \
+            libvine_kumquat.so \
+            libvine_vk_gfxstream.so; do
             if ! unzip -l "$APK" "lib/arm64-v8a/$so" | grep -q "lib/arm64-v8a/$so"; then
               echo "::error::Missing required native binary lib/arm64-v8a/$so in $APK"
               exit 1
             fi
           done
-          echo "All 15 required arm64-v8a native binaries verified."
+          echo "All 19 required arm64-v8a native & GPU binaries verified."
 
       - name: Upload Host APK artifacts
         uses: actions/upload-artifact@v4
