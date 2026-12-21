@@ -418,6 +418,32 @@ static long handle_umount(const tawcroot_syscall_args *args, ucontext_t *uc)
 	return e == TAWC_ENOENT ? e : TAWC_EINVAL;
 }
 
+#define TAWC_LINUX_REBOOT_CMD_HALT      0xcdef0123U
+#define TAWC_LINUX_REBOOT_CMD_CAD_ON    0x89abcdefU
+#define TAWC_LINUX_REBOOT_CMD_CAD_OFF   0x00000000U
+#define TAWC_LINUX_REBOOT_CMD_POWER_OFF 0x4321fedcU
+
+static long handle_reboot(const tawcroot_syscall_args *args, ucontext_t *uc)
+{
+	(void)uc;
+	if (!(tawcroot_namespace.session & TAWC_NS_INIT_SESSION))
+		return TAWC_EPERM;
+	unsigned int cmd = (unsigned int)args->c;
+	if (cmd == TAWC_LINUX_REBOOT_CMD_CAD_ON ||
+	    cmd == TAWC_LINUX_REBOOT_CMD_CAD_OFF)
+		return 0;
+	if (tawcroot_namespace.init_pid &&
+	    tawc_getpid() == tawcroot_namespace.init_pid) {
+		/* Stop init immediately instead of returning ENOSYS/EPERM,
+		 * which causes Android InitFatalReboot() to recurse in abort()
+		 * until stack overflow (SIGSEGV 139) and flood /dev/kmsg. */
+		int code = (cmd == TAWC_LINUX_REBOOT_CMD_POWER_OFF ||
+			    cmd == TAWC_LINUX_REBOOT_CMD_HALT) ? 0 : 1;
+		tawc_exit_group(code);
+	}
+	return TAWC_EPERM;
+}
+
 void tawcroot_control_register(void)
 {
 	tawcroot_dispatch_install(TAWC_SYS_set_robust_list, handle_set_robust_list);
@@ -499,5 +525,6 @@ void tawcroot_control_register(void)
 	tawcroot_dispatch_install(TAWC_SYS_pivot_root,      tawcroot_deny_eperm);
 	tawcroot_dispatch_install(TAWC_SYS_mount,           handle_mount);
 	tawcroot_dispatch_install(TAWC_SYS_umount2,         handle_umount);
+	tawcroot_dispatch_install(TAWC_SYS_reboot,          handle_reboot);
 	tawcroot_dispatch_install(TAWC_SYS_setns,           tawcroot_deny_eperm);
 }

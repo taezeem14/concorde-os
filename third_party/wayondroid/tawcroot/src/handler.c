@@ -28,12 +28,15 @@
 #include "chroot.h"
 #include "handler.h"
 #include "io.h"
+#include "linkstore.h"
+#include "path_scratch.h"
 #include "raw_sys.h"
 #include "stats.h"
 #include "dispatch.h"
 #include "fastpath.h"
 #include "errno_neg.h"
 #include "rescue.h"
+#include "tawc_uapi.h"
 #include "usercopy.h"
 
 extern const char tawcroot_raw_syscall_ret[];
@@ -125,6 +128,48 @@ static volatile tawcroot_handler_obs g_obs;
 # define SYS_SECCOMP 1
 #endif
 
+/* Record the first occurrence per process of any unhandled syscall trapped
+ * by Android 9's legacy Zygote seccomp filter into <store>/enosys.log so
+ * diagnostics immediately identify missing legacy syscall emulations even
+ * after init redirects stderr to /dev/null. */
+static uint64_t g_enosys_logged[8];
+
+__attribute__((noinline))
+static void log_legacy_enosys(long nr, long a0)
+{
+	if (!tawcroot_store_host_path_len) return;
+	if (nr >= 0 && nr < 512) {
+		uint64_t bit = 1ULL << (nr & 63);
+		if (__atomic_fetch_or(&g_enosys_logged[nr >> 6], bit,
+				      __ATOMIC_RELAXED) & bit)
+			return;
+	}
+	TAWCROOT_PATH_SCRATCH_AUTO(scratch);
+	char *path = scratch->buf[0];
+	size_t pn = 0;
+	if (tawc_str_append(path, TAWCROOT_PATH_SCRATCH_SIZE, &pn,
+			    tawcroot_store_host_path) ||
+	    tawc_str_append(path, TAWCROOT_PATH_SCRATCH_SIZE, &pn, "/enosys.log"))
+		return;
+	long fd = tawc_openat(AT_FDCWD, path,
+			      O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC | O_NOFOLLOW,
+			      0644);
+	if (fd < 0) return;
+	char line[96];
+	size_t li = 0;
+	line[0] = 0;
+	long pid = TAWC_RAW(TAWC_SYS_getpid, 0, 0, 0, 0, 0, 0);
+	(void)tawc_str_append(line, sizeof line, &li, "pid=");
+	(void)tawc_str_append_dec(line, sizeof line, &li, pid);
+	(void)tawc_str_append(line, sizeof line, &li, " nr=");
+	(void)tawc_str_append_dec(line, sizeof line, &li, nr);
+	(void)tawc_str_append(line, sizeof line, &li, " a0=");
+	(void)tawc_str_append_dec(line, sizeof line, &li, a0);
+	(void)tawc_str_append(line, sizeof line, &li, "\n");
+	(void)TAWC_RAW(TAWC_SYS_write, fd, (long)line, (long)li, 0, 0, 0);
+	tawc_close((int)fd);
+}
+
 static void sigsys_handler(int sig, siginfo_t *info, void *ucontext)
 {
 	(void)sig;
@@ -192,6 +237,9 @@ static void sigsys_handler(int sig, siginfo_t *info, void *ucontext)
 	uint64_t stats_i0 = tawcroot_stats_inner_seen();
 	long rv = tawcroot_fs_sync();
 	if (!rv) rv = tawcroot_dispatch_call(&args, uc);
+	if (tawc_legacy_seccomp && rv == TAWC_ENOSYS &&
+	    !tawcroot_dispatch_get((int)args.nr))
+		log_legacy_enosys(args.nr, args.a);
 	tawcroot_stats_trap(args.nr, tawcroot_stats_now() - stats_t0,
 			    tawcroot_stats_inner_seen() - stats_i0);
 #ifdef TAWCROOT_TRACE

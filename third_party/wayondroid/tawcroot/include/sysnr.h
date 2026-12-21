@@ -26,6 +26,7 @@
 # define TAWC_SYS_rt_sigaction  134
 # define TAWC_SYS_rt_sigprocmask 135
 # define TAWC_SYS_rt_sigreturn  139
+# define TAWC_SYS_reboot        142
 # define TAWC_SYS_sigaltstack   132
 # define TAWC_SYS_prctl         167
 # define TAWC_SYS_seccomp       277
@@ -332,6 +333,7 @@
 # define TAWC_SYS_pivot_root      155
 # define TAWC_SYS_mount           165
 # define TAWC_SYS_umount2         166   /* x86_64 has no legacy umount; glibc routes through umount2 */
+# define TAWC_SYS_reboot          169
 # define TAWC_SYS_unshare         272
 # define TAWC_SYS_setns           308
 /* close_range emulation (handle_close_range): unshare(CLONE_FILES) for

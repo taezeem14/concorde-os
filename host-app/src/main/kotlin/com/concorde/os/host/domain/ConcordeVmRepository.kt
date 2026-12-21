@@ -1152,6 +1152,14 @@ class ConcordeVmRepository(
             } else {
                 appendLine("\nNo rootless logs found yet under ${logsDir.absolutePath}")
             }
+            val enosysFile = File(vmDir(vmId), "rootless/tawcroot/enosys.log")
+            if (enosysFile.isFile && enosysFile.length() > 0L) {
+                val lines = runCatching { enosysFile.readLines(StandardCharsets.UTF_8) }.getOrDefault(emptyList())
+                if (lines.isNotEmpty()) {
+                    appendLine("\n--- enosys.log ---")
+                    lines.takeLast(40).forEach { appendLine(it) }
+                }
+            }
             val kmsgFile = File(vmDir(vmId), "rootless/rootfs/dev/kmsg")
             if (kmsgFile.isFile && kmsgFile.length() > 0L) {
                 val kmsgLines = runCatching {
@@ -1164,7 +1172,13 @@ class ConcordeVmRepository(
                 }.getOrDefault(emptyList())
                 if (kmsgLines.isNotEmpty()) {
                     appendLine("\n--- kmsg ---")
-                    kmsgLines.takeLast(40).forEach { appendLine(it) }
+                    if (kmsgLines.size <= 80) {
+                        kmsgLines.forEach { appendLine(it) }
+                    } else {
+                        kmsgLines.take(40).forEach { appendLine(it) }
+                        appendLine("... (${kmsgLines.size - 80} lines omitted) ...")
+                        kmsgLines.takeLast(40).forEach { appendLine(it) }
+                    }
                 }
             }
         }

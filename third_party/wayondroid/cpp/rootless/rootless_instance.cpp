@@ -244,11 +244,81 @@ std::string tail_file(const std::string& path, size_t lines, size_t max_bytes = 
     return out;
 }
 
+bool is_reboot_noise(const std::string& s) {
+    return s.rfind("--- init exited:", 0) == 0 ||
+           s.find("InitFatalReboot") != std::string::npos ||
+           s.find("Reboot ending, jumping to kernel") != std::string::npos ||
+           s.find("reboot call returned") != std::string::npos;
+}
+
+// Reads /dev/kmsg preserving both the boot head and crash tail, collapsing
+// repeated InitFatalReboot / reboot-loop lines so the original fatal line is
+// never scrolled away.
+std::string kmsg_excerpt(const std::string& path) {
+    const int fd = open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return "";
+    struct stat st{};
+    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+        close(fd);
+        return "";
+    }
+    const size_t kMaxHead = 262144;
+    const size_t kMaxTail = 65536;
+    std::string text;
+    if ((size_t)st.st_size <= kMaxHead + kMaxTail) {
+        text.resize((size_t)st.st_size);
+        const ssize_t n = pread(fd, text.data(), text.size(), 0);
+        text.resize(n > 0 ? (size_t)n : 0);
+    } else {
+        std::string head(kMaxHead, '\0');
+        std::string tail(kMaxTail, '\0');
+        const ssize_t nh = pread(fd, head.data(), head.size(), 0);
+        const ssize_t nt = pread(fd, tail.data(), tail.size(), st.st_size - (off_t)kMaxTail);
+        head.resize(nh > 0 ? (size_t)nh : 0);
+        tail.resize(nt > 0 ? (size_t)nt : 0);
+        text = head + "\n... (middle truncated) ...\n" + tail;
+    }
+    close(fd);
+    std::replace(text.begin(), text.end(), '\0', '\n');
+    auto raw = split_lines(text);
+    std::vector<std::string> filtered;
+    filtered.reserve(raw.size());
+    size_t noise_kept = 0;
+    size_t noise_skipped = 0;
+    for (const auto& line : raw) {
+        if (line.empty()) continue;
+        if (is_reboot_noise(line)) {
+            if (noise_kept < 4) {
+                filtered.push_back(line);
+                ++noise_kept;
+            } else {
+                ++noise_skipped;
+            }
+        } else {
+            filtered.push_back(line);
+        }
+    }
+    if (noise_skipped > 0) {
+        filtered.push_back("... (" + std::to_string(noise_skipped) + " repeated reboot lines omitted)");
+    }
+    std::string out;
+    if (filtered.size() <= 100) {
+        for (const auto& line : filtered) out += line + "\n";
+    } else {
+        for (size_t i = 0; i < 45; ++i) out += filtered[i] + "\n";
+        out += "... (" + std::to_string(filtered.size() - 100) + " lines omitted) ...\n";
+        for (size_t i = filtered.size() - 55; i < filtered.size(); ++i) out += filtered[i] + "\n";
+    }
+    return out;
+}
+
 // Last meaningful diagnostic line from init.log or /dev/kmsg for error banners.
 std::string last_init_clue(const Layout& layout) {
     for (const std::string& path : {layout.logs + "/init.log", layout.rootfs + "/dev/kmsg"}) {
-        const std::string tail = tail_file(path, 12);
-        auto lines = split_lines(tail);
+        const std::string excerpt = (path.size() >= 5 && path.compare(path.size() - 5, 5, "/kmsg") == 0)
+            ? kmsg_excerpt(path)
+            : tail_file(path, 20);
+        auto lines = split_lines(excerpt);
         for (auto it = lines.rbegin(); it != lines.rend(); ++it) {
             std::string s = *it;
             for (char& c : s) {
@@ -258,7 +328,7 @@ std::string last_init_clue(const Layout& layout) {
             size_t start = 0;
             while (start < s.size() && s[start] == ' ') ++start;
             if (start > 0) s.erase(0, start);
-            if (s.empty() || s.rfind("--- init exited:", 0) == 0) continue;
+            if (s.empty() || is_reboot_noise(s) || s.rfind("... (", 0) == 0) continue;
             if (s.size() > 160) s.resize(160);
             return s;
         }
@@ -655,7 +725,9 @@ std::string Instance::diagnostics() const {
         const std::string t = tail_file(layout_.logs + "/" + name, lines);
         if (!t.empty()) out += std::string("\n--- ") + name + "\n" + t;
     }
-    const std::string kmsg = tail_file(layout_.rootfs + "/dev/kmsg", 40);
+    const std::string enosys = tail_file(layout_.store + "/enosys.log", 40);
+    if (!enosys.empty()) out += "\n--- enosys.log\n" + enosys;
+    const std::string kmsg = kmsg_excerpt(layout_.rootfs + "/dev/kmsg");
     if (!kmsg.empty()) out += "\n--- kmsg\n" + kmsg;
     if (booted_ && state_ == State::Running) {
         const ExecResult r = exec({"logcat", "-d", "-t", "80", "-v", "brief"}, 8000);

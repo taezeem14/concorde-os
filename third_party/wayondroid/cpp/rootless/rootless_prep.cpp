@@ -819,7 +819,7 @@ bool prepare_rootfs(const Layout& l, const PrepOptions& o, std::string* error) {
     for (const char* n : {"__properties__", "cgroup_info", ".booting", "socket", "pts", "input"}) {
         if (!remove_if_exists(R + "/dev/" + n, error)) return false;
     }
-    for (const char* n : {"mounts", "mounts.event", "mnt", "cgroup", "cgroup.registry", "uts", "ids"}) {
+    for (const char* n : {"mounts", "mounts.event", "mnt", "cgroup", "cgroup.registry", "uts", "ids", "enosys.log"}) {
         if (!remove_if_exists(l.store + "/" + n, error)) return false;
     }
     unlink((l.run + "/boot_completed").c_str());
