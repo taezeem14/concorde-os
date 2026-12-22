@@ -37,6 +37,7 @@
 #include "path_scratch.h"
 #include "ports.h"
 #include "raw_sys.h"
+#include "syscalls_socket.h"
 #include "sysnr.h"
 #include "tawc_string.h"
 #include "usercopy.h"
@@ -51,7 +52,12 @@
 #define NE_MSG_DONTWAIT 0x40
 #define NE_SOL_SOCKET 1
 #define NE_SOL_NETLINK 270
+#define NE_SO_SNDBUF 7
+#define NE_SO_RCVBUF 8
+#define NE_SO_PRIORITY 12
 #define NE_SO_BINDTODEVICE 25
+#define NE_SO_SNDBUFFORCE 32
+#define NE_SO_RCVBUFFORCE 33
 #define NE_SO_MARK 36
 #define NE_SO_DOMAIN 39
 #define NE_SO_BINDTOIFINDEX 62
@@ -937,8 +943,32 @@ long tawcroot_netemu_setsockopt(const tawcroot_syscall_args *a, ucontext_t *uc)
 			long r = TAWC_RAW(TAWC_SYS_setsockopt, a->a, a->b, a->c, a->d, a->e, 0);
 			return r < 0 ? 0 : r;
 		}
+		/* Privileged buffer-size overrides (CAP_NET_ADMIN): Android's
+		 * uevent_open_socket() (ueventd, vold, netd) requests 16 MiB via
+		 * SO_RCVBUF and falls back to SO_RCVBUFFORCE whenever host
+		 * net.core.rmem_max is smaller (standard on Android 9 / 4.4
+		 * kernels). Downgrade EPERM/EACCES to the non-force option so
+		 * the kernel-clamped buffer succeeds instead of aborting. */
+		if (opt == NE_SO_RCVBUFFORCE || opt == NE_SO_SNDBUFFORCE) {
+			long r = TAWC_RAW(TAWC_SYS_setsockopt, a->a, a->b, a->c, a->d, a->e, 0);
+			if (r == TAWC_EPERM || r == TAWC_EACCES) {
+				int plain = opt == NE_SO_RCVBUFFORCE ? NE_SO_RCVBUF : NE_SO_SNDBUF;
+				long f = TAWC_RAW(TAWC_SYS_setsockopt, a->a, NE_SOL_SOCKET,
+						  plain, a->d, a->e, 0);
+				return (f < 0 && f != TAWC_EPERM && f != TAWC_EACCES) ? f : 0;
+			}
+			return r;
+		}
+		if (opt == NE_SO_PRIORITY) {
+			long r = TAWC_RAW(TAWC_SYS_setsockopt, a->a, a->b, a->c, a->d, a->e, 0);
+			return (r == TAWC_EPERM || r == TAWC_EACCES) ? 0 : r;
+		}
 	}
-	return TAWC_RAW(TAWC_SYS_setsockopt, a->a, a->b, a->c, a->d, a->e, 0);
+	long r = TAWC_RAW(TAWC_SYS_setsockopt, a->a, a->b, a->c, a->d, a->e, 0);
+	/* An AF_UNIX uevent/nflog stub rejects SOL_NETLINK and privileged
+	 * socket options that would succeed on a real netlink socket. */
+	if (r < 0 && tawcroot_socket_is_uevent_stub((int)a->a)) return 0;
+	return r;
 }
 
 /* ---- SIOC* ioctls ---- */

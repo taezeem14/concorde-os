@@ -51,6 +51,13 @@ static long tmpfile_memfd_fallback(unsigned int flags)
 		if (fd >= 0) {
 			(void)TAWC_RAW(TAWC_SYS_unlinkat, tawcroot_tmp_dirfd,
 				       (long)name, 0, 0, 0, 0);
+			/* Tag with SHM_FILE_TAG (01600) so tawcroot_shm_seal_fcntl()
+			 * emulates F_ADD_SEALS / F_GET_SEALS across processes.
+			 * Linux memfd_create without MFD_ALLOW_SEALING (0x2)
+			 * starts with F_SEAL_SEAL (0x1). */
+			unsigned int init_seals = (flags & 2U) ? 0U : 1U;
+			(void)TAWC_RAW(TAWC_SYS_fchmod, fd,
+				       (long)(01600U | init_seals), 0, 0, 0, 0);
 			return fd;
 		}
 		if (fd != TAWC_EEXIST)

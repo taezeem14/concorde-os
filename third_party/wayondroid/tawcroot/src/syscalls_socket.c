@@ -162,9 +162,9 @@ static int is_uevent_stub_name(const struct tawc_sockaddr_un *un, long len)
 }
 
 /* Ask the kernel whether `fd` is one of our stubs. Only called from
- * bind(), and only for an AF_NETLINK address, so the extra syscall
- * never lands on a hot path. */
-static int fd_is_uevent_stub(int fd)
+ * bind() (for AF_NETLINK addresses) and setsockopt() error fallback,
+ * so the extra syscall never lands on a hot path. */
+int tawcroot_socket_is_uevent_stub(int fd)
 {
 	struct tawc_sockaddr_un un;
 	uint32_t len = sizeof un;
@@ -173,6 +173,11 @@ static int fd_is_uevent_stub(int fd)
 			   0, 0, 0);
 	if (rv < 0) return 0;
 	return is_uevent_stub_name(&un, (long)len);
+}
+
+static int fd_is_uevent_stub(int fd)
+{
+	return tawcroot_socket_is_uevent_stub(fd);
 }
 
 /* A netlink destination (the kernel) on one of our stubs: send to the

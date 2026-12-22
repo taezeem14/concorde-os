@@ -12,3 +12,7 @@ void tawcroot_socket_register(void);
  * syscalls_socket.c). Test teardown only — the fds themselves live in
  * tawcroot_reserved_fds and are closed by the caller. */
 void tawcroot_socket_reset(void);
+
+/* True iff `fd` is one of our AF_UNIX stubs standing in for a denied
+ * AF_NETLINK (uevent / nflog / netfilter) socket. */
+int tawcroot_socket_is_uevent_stub(int fd);
